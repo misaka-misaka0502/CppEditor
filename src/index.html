@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self' blob:; img-src 'self' data: https: http:; connect-src 'self'" />
+  <title>CppEditor</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="background-fullscreen" class="cpp-background-layer" aria-hidden="true"></div>
+  <header id="titlebar">
+    <div class="tb-left">
+      <span class="tb-logo">&lt;/&gt;</span>
+      <span class="tb-name">CppEditor</span>
+      <span id="tb-file" class="tb-file"></span>
+    </div>
+    <div class="tb-right">
+      <button class="tb-btn" id="btn-new" title="新建文件 (Ctrl+N)">
+        <svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
+      </button>
+      <button class="tb-btn" id="btn-open" title="打开文件 (Ctrl+O)">
+        <svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>
+      </button>
+      <button class="tb-btn" id="btn-folder" title="打开文件夹 (Ctrl+Shift+O)">
+        <svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M20 6h-8l-2-2H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm0 12H4V8h16v10z"/></svg>
+      </button>
+      <button class="tb-btn" id="btn-save" title="保存 (Ctrl+S)">
+        <svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M17 3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V7l-4-4zm-5 16c-1.66 0-3-1.34-3-3s1.34-3 3-3 3 1.34 3 3-1.34 3-3 3zm3-10H5V5h10v4z"/></svg>
+      </button>
+      <button class="tb-btn run" id="btn-run" title="编译并运行 (F5)">
+        <svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
+      </button>
+      <button class="tb-btn test" id="btn-tests" title="运行全部测试 (F6)">
+        <svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>
+      </button>
+      <button class="tb-btn cf" id="btn-cf-submit" title="提交到 Codeforces (F8)">
+        <svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
+      </button>
+      <button class="tb-btn build" id="btn-build" title="仅编译 (Ctrl+Shift+B)">
+        <svg viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M22.7 19l-9.1-9.1c.9-2.3.4-5-1.5-6.9-2-2-5-2.4-7.4-1.3L9 6 6 9 1.6 4.7C.4 7.1.9 10.1 2.9 12.1c1.9 1.9 4.6 2.4 6.9 1.5l9.1 9.1c.4.4 1 .4 1.4 0l2.3-2.3c.5-.4.5-1.1.1-1.4z"/></svg>
+      </button>
+      <button class="tb-btn" id="btn-sidebar" title="切换侧边栏 (Ctrl+B)">
+        <svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M3 5h18v14H3V5zm2 2v10h6V7H5zm8 0v10h6V7h-6z"/></svg>
+      </button>
+      <div id="more-menu">
+        <button class="tb-btn" id="btn-more" title="更多设置">
+          <svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg>
+        </button>
+        <div id="more-dropdown" class="hidden">
+          <div class="mm-item" id="mm-compile">编译选项…</div>
+          <div class="mm-sep"></div>
+          <div class="mm-label">运行位置</div>
+          <div class="mm-radio" id="mm-mode-panel"><span class="mm-dot"></span>集成面板</div>
+          <div class="mm-radio" id="mm-mode-console"><span class="mm-dot"></span>独立控制台</div>
+          <div class="mm-sep"></div>
+          <div class="mm-item" id="mm-compiler">选择 C++ 编译器…</div>
+          <div class="mm-item" id="mm-background">背景设置…</div>
+          <div class="mm-item" id="mm-cf-settings">Codeforces 提交设置…</div>
+          <div class="mm-item" id="mm-about">关于 CppEditor</div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <div id="app">
+    <aside id="activitybar">
+      <div id="background-auxiliarybar" class="cpp-background-layer" aria-hidden="true"></div>
+      <button class="ab-btn active" id="ab-explorer" title="资源管理器">
+        <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>
+      </button>
+      <button class="ab-btn" id="ab-tests" title="测试 (F6)">
+        <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
+      </button>
+      <button class="ab-btn" id="ab-debug" title="运行与调试 (F7)">
+        <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M8 5v14l8-7-8-7zm10.5 3.5-1.4 1.4c.25.65.4 1.36.4 2.1s-.15 1.45-.4 2.1l1.4 1.4c.62-1.03 1-2.22 1-3.5s-.38-2.47-1-3.5zM5.5 8.5c-.62 1.03-1 2.22-1 3.5s.38 2.47 1 3.5l1.4-1.4A5.9 5.9 0 016.5 12c0-.74.15-1.45.4-2.1L5.5 8.5z"/></svg>
+      </button>
+    </aside>
+    <aside id="sidebar">
+      <div id="background-sidebar" class="cpp-background-layer" aria-hidden="true"></div>
+      <div id="view-explorer" class="sidebar-view active">
+        <div id="sidebar-head">
+          <span class="sh-title">资源管理器</span>
+          <div class="sh-actions">
+            <button id="btn-new-file" title="新建文件" disabled>＋</button>
+            <button id="btn-new-folder" title="新建文件夹" disabled>＋▾</button>
+            <button id="btn-refresh" title="刷新">↻</button>
+          </div>
+        </div>
+        <div id="sidebar-body">
+          <div id="tree-root"></div>
+        </div>
+      </div>
+      <div id="view-tests" class="sidebar-view">
+        <div id="tests-head">
+          <span class="sh-title">测试</span>
+          <div class="tests-head-btns">
+            <button id="btn-tests-run" title="运行全部测试 (F6)">▶</button>
+            <button id="btn-tests-stop" disabled title="停止">■</button>
+            <button id="btn-tests-add" title="添加用例">＋</button>
+            <button id="btn-tests-import" title="导入样例文件夹">⇩</button>
+            <button id="btn-tests-url-import" title="从链接导入题目 (QOJ)">🔗</button>
+          </div>
+        </div>
+        <div id="tests-subhead">
+          <label for="tests-mode">输入</label>
+          <select id="tests-mode">
+            <option value="cases" selected>全部用例</option>
+            <option value="manual">手动输入</option>
+            <option value="file">文件输入</option>
+          </select>
+          <label for="tests-timelimit">时限</label>
+          <select id="tests-timelimit">
+            <option value="500">500 ms</option>
+            <option value="1000" selected>1000 ms</option>
+            <option value="2000">2000 ms</option>
+            <option value="3000">3000 ms</option>
+            <option value="5000">5000 ms</option>
+          </select>
+        </div>
+        <div id="tests-status-line"><span id="tests-status"></span></div>
+        <div id="tests-problem" class="hidden">
+          <span id="tests-problem-name"></span>
+          <span id="tests-problem-meta"></span>
+          <button id="tests-problem-open" title="在浏览器中打开题目">↗</button>
+        </div>
+        <div id="tests-body">
+          <div id="tests-list"></div>
+          <div id="tests-single">
+            <div id="tests-single-input">
+              <div class="ts-label">输入 <button id="btn-tests-run-single">▶ 运行</button></div>
+              <textarea id="tests-manual-input" spellcheck="false" placeholder="在此粘贴程序的完整输入…"></textarea>
+              <div id="tests-file-row">
+                <span id="tests-file-name">未选择文件</span>
+                <button id="btn-tests-pick-file">选择 .in 文件</button>
+              </div>
+            </div>
+            <div id="tests-single-result">
+              <div class="ts-label" id="tests-single-status">尚未运行</div>
+              <pre id="tests-single-output"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="view-debug" class="sidebar-view">
+        <div id="debug-head">
+          <span class="sh-title">运行与调试</span>
+          <div class="debug-controls">
+            <button id="btn-debug-start" title="开始 / 继续 (F7)"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M8 5v14l11-7z"/></svg></button>
+            <button id="btn-debug-pause" title="暂停 (Shift+F7)" disabled><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg></button>
+            <button id="btn-debug-next" title="单步跳过 (F10)" disabled><svg viewBox="0 0 24 24"><path fill="currentColor" d="M15 6v3H9a5 5 0 000 10h1v-2H9a3 3 0 010-6h6v3l4-4-4-4z"/></svg></button>
+            <button id="btn-debug-step" title="单步进入 (F11)" disabled><svg viewBox="0 0 24 24"><path fill="currentColor" d="M11 4h2v10l3.5-3.5 1.4 1.4-5.9 5.9-5.9-5.9 1.4-1.4L11 14V4zm-5 15h12v2H6z"/></svg></button>
+            <button id="btn-debug-finish" title="单步跳出 (Shift+F11)" disabled><svg viewBox="0 0 24 24"><path fill="currentColor" d="M11 20h2V10l3.5 3.5 1.4-1.4L12 6.2l-5.9 5.9 1.4 1.4L11 10v10zM6 3h12v2H6z"/></svg></button>
+            <button id="btn-debug-stop" title="停止 (Shift+F5)" disabled><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 6h12v12H6z"/></svg></button>
+          </div>
+        </div>
+        <div id="debug-status" class="idle"><span class="debug-status-dot"></span><span id="debug-status-text">未启动</span></div>
+        <div id="debug-exception" class="hidden"></div>
+        <div id="debug-body">
+          <section class="debug-section open" data-debug-section="scalars">
+            <button class="debug-section-head"><span class="debug-chevron">▾</span><span>普通变量</span><span id="debug-scalars-count" class="debug-count">0</span></button>
+            <div id="debug-scalars" class="debug-section-body"><div class="debug-empty">尚未暂停</div></div>
+          </section>
+          <section class="debug-section open" data-debug-section="containers">
+            <button class="debug-section-head"><span class="debug-chevron">▾</span><span>容器</span><span id="debug-containers-count" class="debug-count">0</span></button>
+            <div id="debug-containers" class="debug-section-body"><div class="debug-empty">尚未暂停</div></div>
+          </section>
+          <section class="debug-section open" data-debug-section="stack">
+            <button class="debug-section-head"><span class="debug-chevron">▾</span><span>调用栈</span><span id="debug-stack-count" class="debug-count">0</span></button>
+            <div id="debug-stack" class="debug-section-body"><div class="debug-empty">尚未暂停</div></div>
+          </section>
+          <section class="debug-section open" data-debug-section="breakpoints">
+            <button class="debug-section-head"><span class="debug-chevron">▾</span><span>断点</span><span id="debug-breakpoints-count" class="debug-count">0</span></button>
+            <div id="debug-breakpoints" class="debug-section-body"><div class="debug-empty">暂无断点</div></div>
+          </section>
+        </div>
+      </div>
+    </aside>
+
+    <main id="main">
+      <div id="tabbar"></div>
+      <div id="editor-wrap">
+        <div id="background-editor" class="cpp-background-layer" aria-hidden="true"></div>
+        <div id="editor-host"></div>
+        <div id="welcome">
+          <div class="wl-card">
+            <div class="wl-logo">&lt;/&gt;</div>
+            <h1>CppEditor</h1>
+            <p class="wl-sub">为 C++ 打造的轻量现代编辑器</p>
+            <div class="wl-btns">
+              <button class="wl-btn primary" id="wl-open-file">打开文件</button>
+              <button class="wl-btn" id="wl-open-folder">打开文件夹</button>
+            </div>
+            <div class="wl-features">
+              <div class="wf"><b>语法高亮</b><span>关键字 · 类型 · 字符串 · 注释</span></div>
+              <div class="wf"><b>括号补全</b><span>自动闭合 · 彩虹配对高亮</span></div>
+              <div class="wf"><b>自动缩进</b><span>智能缩进 · 多光标编辑</span></div>
+              <div class="wf"><b>编译运行</b><span>F5 一键编译运行（g++）</span></div>
+              <div class="wf"><b>代码补全</b><span>关键字 · 头文件 · STL · 变量</span></div>
+              <div class="wf"><b>样例测试</b><span>F6 批量测试 · 计时判 TLE</span></div>
+            </div>
+            <div class="wl-keys">
+              <span><kbd>Ctrl</kbd>+<kbd>N</kbd> 新建</span>
+              <span><kbd>Ctrl</kbd>+<kbd>O</kbd> 打开</span>
+              <span><kbd>Ctrl</kbd>+<kbd>S</kbd> 保存</span>
+              <span><kbd>Ctrl</kbd>+<kbd>F</kbd> 查找替换</span>
+              <span><kbd>Ctrl</kbd>+<kbd>B</kbd> 侧边栏</span>
+              <span><kbd>Ctrl</kbd>+<kbd>W</kbd> 关闭标签</span>
+              <span><kbd>F5</kbd> 编译并运行</span>
+              <span><kbd>Ctrl</kbd>+<kbd>Space</kbd> 代码补全</span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="output-panel">
+        <div id="background-panel" class="cpp-background-layer" aria-hidden="true"></div>
+        <div id="output-head">
+          <div class="op-tabs">
+            <button class="op-tab active" data-panel="build" title="编译输出">输出</button>
+            <button class="op-tab" data-panel="term" title="程序运行终端">终端</button>
+            <button class="op-tab" data-panel="problems" title="实时语法错误列表">问题</button>
+          </div>
+          <span id="op-status" class="op-status"></span>
+          <div class="op-actions">
+            <button id="btn-term-stop" title="停止运行中的程序 (Ctrl+C)">■ 停止</button>
+            <button id="btn-op-clear" title="清空输出">清空</button>
+            <button id="btn-op-close" title="关闭输出面板 (Ctrl+J)">×</button>
+          </div>
+        </div>
+        <div id="panel-build" class="op-pane active">
+          <pre id="output-content"></pre>
+        </div>
+        <div id="panel-term" class="op-pane">
+          <pre id="term-output"></pre>
+          <div id="term-input-row">
+            <span id="term-prompt">❯</span>
+            <input id="term-input" type="text" spellcheck="false" autocomplete="off"
+                   placeholder="程序等待输入时在此键入，回车发送；Ctrl+C 停止程序" disabled />
+            <span id="term-state"></span>
+          </div>
+        </div>
+        <div id="panel-problems" class="op-pane">
+          <div id="problems-head">
+            <span id="problems-state">语法检查已开启（g++ -fsyntax-only）</span>
+          </div>
+          <div id="problems-list"></div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <footer id="statusbar">
+    <div class="sb-left">
+      <span id="sb-file">未打开文件</span>
+    </div>
+    <div class="sb-right">
+      <span class="sb-item" id="sb-pos">Ln 1, Col 1</span>
+      <span class="sb-item" id="sb-encoding">UTF-8</span>
+      <span class="sb-item" id="sb-indent">Spaces: 4</span>
+      <span class="sb-item" id="sb-flags" title="编译选项"></span>
+      <span class="sb-item" id="sb-compiler" title="">检测编译器…</span>
+      <button class="sb-item sb-background" id="sb-background" type="button" title="背景快捷命令">▧ 背景</button>
+      <span class="sb-item lang">C++</span>
+    </div>
+  </footer>
+
+  <div id="toast-host"></div>
+  <div id="modal-root"></div>
+  <div id="background-quick-menu" class="background-quick-menu hidden">
+    <button type="button" data-background-command="settings">背景设置…</button>
+    <button type="button" data-background-command="toggle">启用背景</button>
+    <button type="button" data-background-command="next">切换下一张</button>
+    <button type="button" data-background-command="pause">暂停轮播</button>
+  </div>
+  <div id="ctx-menu" class="hidden"></div>
+  <div id="drop-overlay"><div class="drop-inner">松开以打开文件 / 文件夹</div></div>
+  <div id="loading-overlay" class="hidden">
+    <div class="loading-spinner"></div>
+    <span>正在加载编辑器…</span>
+  </div>
+
+  <script src="/vs/loader.js"></script>
+  <script src="/completions.js"></script>
+  <script src="/background.js"></script>
+  <script src="/renderer.js"></script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+{
+  "name": "cpp-editor",
+  "productName": "CppEditor",
+  "version": "1.0.0",
+  "description": "面向 C++ 的现代代码编辑器（Electron + Monaco）",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "author": "",
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^43.2.0",
+    "monaco-editor": "^0.56.0"
+  }
+}
