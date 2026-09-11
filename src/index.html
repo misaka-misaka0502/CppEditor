@@ -55,6 +55,7 @@
           <div class="mm-radio" id="mm-mode-console"><span class="mm-dot"></span>独立控制台</div>
           <div class="mm-sep"></div>
           <div class="mm-item" id="mm-compiler">选择 C++ 编译器…</div>
+          <div class="mm-item" id="mm-clangd">选择 clangd…</div>
           <div class="mm-item" id="mm-background">背景设置…</div>
           <div class="mm-item" id="mm-cf-settings">Codeforces 提交设置…</div>
           <div class="mm-item" id="mm-about">关于 CppEditor</div>
@@ -307,6 +308,7 @@
       <span class="sb-item" id="sb-indent">Spaces: 4</span>
       <span class="sb-item" id="sb-flags" title="编译选项"></span>
       <span class="sb-item" id="sb-compiler" title="">检测编译器…</span>
+      <button class="sb-item clangd idle" id="sb-clangd" type="button" title="clangd 语义补全">clangd 等待</button>
       <button class="sb-item sb-background" id="sb-background" type="button" title="背景快捷命令">▧ 背景</button>
       <span class="sb-item lang">C++</span>
     </div>
@@ -329,6 +331,7 @@
 
   <script src="/vs/loader.js"></script>
   <script src="/completions.js"></script>
+  <script src="/clangd-client.js"></script>
   <script src="/background.js"></script>
   <script src="/renderer.js"></script>
 </body>

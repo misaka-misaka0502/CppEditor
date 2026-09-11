@@ -9,6 +9,7 @@ const child_process = require('child_process');
 const cfUtils = require('./cf-utils');
 const { CodeforcesBrowserClient } = require('./codeforces-browser');
 const { GdbDebugger, debuggerPathForCompiler } = require('./gdb-debugger');
+const { ClangdManager, executableVersion } = require('./clangd-manager');
 
 // Electron 由 GUI 启动器或自动化工具拉起时，父进程可能先关闭日志管道。
 // stdout/stderr 的 EPIPE 只表示日志接收端已离开，不应让主进程弹出异常窗口。
@@ -66,6 +67,8 @@ const CLOSE_TAB_TEST_PATH = argValue('close-tab-test');
 const STRESS_TEST_PATH = argValue('stress-test');
 const BACKGROUND_TEST_PATH = argValue('background-test');
 const BACKGROUND_TEST_SHOT = argValue('background-test-shot');
+const CLANGD_TEST_PATH = argValue('clangd-test');
+const CLANGD_TEST_FILE = argValue('clangd-test-file');
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -117,6 +120,11 @@ const DEFAULT_COMPILE_SETTINGS = {
   debug: true,
   sanitize: 'none', // none | glibcxx | ubsan | asan
   extra: ''
+};
+
+const DEFAULT_LANGUAGE_SETTINGS = {
+  enabled: true,
+  clangdPath: ''
 };
 
 const BACKGROUND_AREAS = ['editor', 'fullscreen', 'sidebar', 'auxiliarybar', 'panel'];
@@ -193,6 +201,10 @@ function getCompileSettings() {
   return { ...DEFAULT_COMPILE_SETTINGS, ...(readSettings().compile || {}) };
 }
 
+function getLanguageSettings() {
+  return { ...DEFAULT_LANGUAGE_SETTINGS, ...(readSettings().languageService || {}) };
+}
+
 function warningFlags(mode) {
   if (mode === 'strict') return ['-Wall', '-Wextra', '-Werror'];
   if (mode === 'none') return ['-w'];
@@ -230,6 +242,7 @@ function buildLintArgs(tmpFile, file) {
 let runMode = 'panel'; // 'panel' = 集成终端面板, 'console' = 独立控制台窗口
 let activeProcess = null;
 let activeLintProc = null;
+const activeLintTempFiles = new Set();
 const activeCaseProcesses = new Map();
 const debugSession = new GdbDebugger();
 let companionServer = null;
@@ -237,6 +250,28 @@ let companionPort = null;
 let companionTestData = null;
 let pchBusy = false;
 let backgroundPickerDirectory = null;
+let languageManager = null;
+
+function sendLanguageMessage(channel, payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+function getLanguageManager() {
+  if (languageManager) return languageManager;
+  languageManager = new ClangdManager({
+    projectRoot: ROOT,
+    storageDir: path.join(app.getPath('userData'), 'clangd'),
+    getCompiler: detectCompiler,
+    getCompileSettings,
+    getLanguageSettings
+  });
+  languageManager.on('status', (status) => sendLanguageMessage('language:status', status));
+  languageManager.on('diagnostics', (payload) => sendLanguageMessage('language:diagnostics', payload));
+  languageManager.on('log', (text) => console.log('[clangd] ' + text));
+  return languageManager;
+}
 
 // ---------- 编译器与设置 ----------
 function settingsPath() {
@@ -1423,6 +1458,7 @@ function checkSyntax(file, content) {
     );
     try {
       fs.writeFileSync(tmpFile, content, 'utf8');
+      activeLintTempFiles.add(tmpFile);
     } catch (e) {
       resolve({ error: e.message });
       return;
@@ -1457,12 +1493,32 @@ function checkSyntax(file, content) {
       } catch {
         /* 忽略 */
       }
+      activeLintTempFiles.delete(tmpFile);
       if (activeLintProc === proc) activeLintProc = null;
       resolve(result);
     };
     proc.on('error', (err) => finish({ error: err.message }));
     proc.on('close', (code) => finish({ diagnostics: parseDiagnostics(out), code }));
   });
+}
+
+function cleanupActiveLint() {
+  if (activeLintProc) {
+    try {
+      activeLintProc.kill();
+    } catch {
+      /* 进程可能已经退出。 */
+    }
+    activeLintProc = null;
+  }
+  for (const tmpFile of activeLintTempFiles) {
+    try {
+      fs.unlinkSync(tmpFile);
+    } catch {
+      /* 子进程仍在释放文件时，原 finish 回调还会再次尝试。 */
+    }
+  }
+  activeLintTempFiles.clear();
 }
 
 function setRunMode(mode, win) {
@@ -1736,10 +1792,88 @@ function registerIpc() {
     if (r.canceled || !r.filePaths[0]) return { canceled: true };
     const compiler = r.filePaths[0];
     writeSettings({ ...readSettings(), compilerPath: compiler });
+    if (languageManager) languageManager.restart();
     return { path: compiler, version: compilerVersion(compiler) };
   });
 
   ipcMain.handle('build:compile', (_e, file) => compileFile(file));
+
+  ipcMain.handle('language:getStatus', () => getLanguageManager().currentStatus());
+  ipcMain.handle('language:getScratchDirectory', () => app.getPath('temp'));
+
+  ipcMain.handle('language:selectClangd', async () => {
+    const r = await dialog.showOpenDialog({
+      title: '选择 clangd 语言服务器',
+      properties: ['openFile'],
+      filters: [
+        { name: 'clangd', extensions: ['exe'] },
+        { name: 'All Files', extensions: ['*'] }
+      ]
+    });
+    if (r.canceled || !r.filePaths[0]) return { canceled: true };
+    const clangdPath = r.filePaths[0];
+    const version = executableVersion(clangdPath);
+    if (!version) return { error: '所选文件不是可用的 clangd。' };
+    const current = readSettings();
+    const languageService = {
+      ...DEFAULT_LANGUAGE_SETTINGS,
+      ...(current.languageService || {}),
+      enabled: true,
+      clangdPath
+    };
+    writeSettings({ ...current, languageService });
+    await getLanguageManager().restart();
+    return { ok: true, path: clangdPath, version };
+  });
+
+  ipcMain.handle('language:setEnabled', async (_e, enabled) => {
+    const current = readSettings();
+    const languageService = {
+      ...DEFAULT_LANGUAGE_SETTINGS,
+      ...(current.languageService || {}),
+      enabled: !!enabled
+    };
+    writeSettings({ ...current, languageService });
+    if (languageService.enabled) await getLanguageManager().restart();
+    else await getLanguageManager().stop(true);
+    return getLanguageManager().currentStatus();
+  });
+
+  ipcMain.handle('language:restart', () => getLanguageManager().restart());
+
+  ipcMain.handle('language:openDocument', (_e, document) => {
+    getLanguageManager().openDocument(document);
+    return { ok: true };
+  });
+
+  ipcMain.handle('language:changeDocument', (_e, document) => {
+    getLanguageManager().changeDocument(document);
+    return { ok: true };
+  });
+
+  ipcMain.handle('language:saveDocument', (_e, document) => {
+    getLanguageManager().saveDocument(document);
+    return { ok: true };
+  });
+
+  ipcMain.handle('language:closeDocument', (_e, uri) => {
+    getLanguageManager().closeDocument(uri);
+    return { ok: true };
+  });
+
+  const languageMethods = new Set([
+    'textDocument/completion',
+    'textDocument/signatureHelp',
+    'textDocument/hover',
+    'textDocument/definition',
+    'textDocument/references',
+    'textDocument/prepareRename',
+    'textDocument/rename'
+  ]);
+  ipcMain.handle('language:request', (_e, method, params, timeoutMs) => {
+    if (!languageMethods.has(method)) throw new Error('Unsupported language request: ' + method);
+    return getLanguageManager().request(method, params, timeoutMs);
+  });
 
   ipcMain.handle('debug:available', () => {
     const debuggerPath = detectDebugger();
@@ -1924,6 +2058,7 @@ function registerIpc() {
     ) {
       setTimeout(generateBitsPch, 300);
     }
+    if (languageManager) languageManager.restart();
     return { ok: true };
   });
 
@@ -2079,6 +2214,7 @@ function buildMenu(win) {
         },
         { type: 'separator' },
         { label: '选择 C++ 编译器…', click: () => send('select-compiler') },
+        { label: '选择 clangd…', click: () => send('select-clangd') },
         { label: '编译选项…', click: () => send('compile-settings') },
         { type: 'separator' },
         { label: '提交到 Codeforces', accelerator: 'F8', click: () => send('cf-submit') }
@@ -2178,6 +2314,7 @@ function createWindow(server) {
         console.log('close-save-error: ' + String(err));
       }
       await debugSession.stop();
+      if (languageManager) await languageManager.stop(false);
       cancelAllTestCases();
       win.close();
     })();
@@ -2376,6 +2513,246 @@ if (!gotLock) {
       console.log('RUN_TEST_RESULT ' + JSON.stringify(r));
       log('RUN_TEST_RESULT ' + JSON.stringify(r));
       app.exit(0);
+      return;
+    }
+    if (CLANGD_TEST_PATH) {
+      const testDir = fs.mkdtempSync(path.join(app.getPath('temp'), 'cppeditor-clangd-test-'));
+      const sourceFile = CLANGD_TEST_FILE ? path.resolve(CLANGD_TEST_FILE) : path.join(testDir, 'clangd-test.cpp');
+      const ownsSource = !CLANGD_TEST_FILE;
+      const headerFile = path.join(path.dirname(sourceFile), 'clangd-test-helper.hpp');
+      const ownsHeader = !fs.existsSync(headerFile);
+      const validSource = [
+        '#include <bits/stdc++.h>',
+        '#include <ext/pb_ds/assoc_container.hpp>',
+        '#include "clangd-test-helper.hpp"',
+        '#pragma GCC optimize("O3")',
+        'using namespace std;',
+        'using namespace __gnu_pbds;',
+        'int local_helper(int a, int b) { return a + b; }',
+        'int main() {',
+        '  __int128 wide = 1;',
+        '  int n = 5; int local[n]; local[0] = 0;',
+        '  int bits = __builtin_popcount(7u);',
+        '  gp_hash_table<int, int> table;',
+        '  table[1] = 2;',
+        '  vector<pair<int, int>> values(1);',
+        '  values[0].first = 3;',
+        '  vector<int> graph[200005];',
+        '  static int huge[200005];',
+        '  return local_helper(bits, int(wide)) + external_helper(table[1]) + values[0].first + local[0] + huge[0] + int(graph[0].size());',
+        '}',
+        ''
+      ].join('\n');
+      if (ownsSource) fs.writeFileSync(sourceFile, validSource, 'utf8');
+      if (ownsHeader) {
+        fs.writeFileSync(
+          headerFile,
+          '#pragma once\ninline int external_helper(int value) { return value + 1; }\n',
+          'utf8'
+        );
+      }
+      registerIpc();
+      const server = await createStaticServer();
+      const win = createWindow(server);
+      win.webContents.once('did-finish-load', async () => {
+        const ready = await waitForAppReady(win, 20000);
+        if (!ready || !fs.existsSync(sourceFile)) {
+          fs.writeFileSync(CLANGD_TEST_PATH, JSON.stringify({ error: 'not-ready-or-file-missing' }, null, 2));
+          app.exit(2);
+          return;
+        }
+        try {
+          const script =
+            '(async () => {' +
+            'const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));' +
+            'const waitModel=async(timeout=30000)=>{const t=Date.now();while(Date.now()-t<timeout){if(window.__clangdModelReady())return Date.now()-t;await sleep(50);}throw new Error("clangd model timeout: "+JSON.stringify(window.__clangdStatus()));};' +
+            `await window.__openPath(${JSON.stringify(sourceFile)});` +
+            'const initialReadyMs=await waitModel();' +
+            'await sleep(250);' +
+            'const out={initialReadyMs,status:window.__clangdStatus(),badge:{text:document.getElementById("sb-clangd").textContent,className:document.getElementById("sb-clangd").className}};' +
+            'out.initialMarkers=window.__clangdMarkers().map(m=>({severity:m.severity,message:m.message,line:m.startLineNumber,column:m.startColumn}));' +
+            'out.hover=await window.__clangdRequest("textDocument/hover",7,6);' +
+            'out.definition=await window.__clangdRequest("textDocument/definition",18,12);' +
+            'out.references=await window.__clangdRequest("textDocument/references",7,6,{context:{includeDeclaration:true}});' +
+            'const signatureLine=window.__editor.getModel().getLineContent(18);const comma=signatureLine.indexOf(",");' +
+            'out.signature=await window.__clangdRequest("textDocument/signatureHelp",18,comma+2,{context:{triggerKind:1,isRetrigger:false}});' +
+            'const externalLine=window.__editor.getModel().getLineContent(18);const externalColumn=externalLine.indexOf("external_helper")+2;' +
+            'out.externalDefinition=await window.__clangdRequest("textDocument/definition",18,externalColumn);' +
+            'out.localRename=await window.__clangdRename(7,6,"renamed_local_helper");' +
+            'window.__editor.setPosition({lineNumber:18,column:externalColumn});' +
+            'window.__editor.trigger("clangd-test","editor.action.revealDefinition",{});await sleep(700);' +
+            'out.definitionOpened=window.__activeTabName();' +
+            `await window.__openPath(${JSON.stringify(sourceFile)});` +
+            'await waitModel();await sleep(500);' +
+            'out.externalRename=await window.__clangdRename(18,externalColumn,"renamed_external_helper");' +
+            `const valid=${JSON.stringify(validSource)};` +
+            'let model=window.__editor.getModel();' +
+            'model.setValue(valid.replace("values[0].first = 3;","values[0].fi"));await sleep(300);' +
+            'let line=model.getLineContent(15);out.firstCompletion=await window.__clangdComplete(15,line.length+1);' +
+            'model.setValue(valid.replace("values[0].first = 3;","auto item = make_pair(1, 2);\\n  item.se"));await sleep(300);' +
+            'line=model.getLineContent(16);out.secondCompletion=await window.__clangdComplete(16,line.length+1);' +
+            'window.__newFile();model=window.__editor.getModel();' +
+            'model.setValue("#include <bits/stdc++.h>\\nusing namespace std;\\nint main(){ vector<pair<int,int>> values(1); values[0].fi }\\n");' +
+            'out.unsavedReadyMs=await waitModel();line=model.getLineContent(3);' +
+            'out.unsavedCompletion=await window.__clangdComplete(3,line.indexOf("fi")+3);' +
+            'out.unsavedMarkers=window.__clangdMarkers().map(m=>m.message);' +
+            'return out;' +
+            '})()';
+          const result = await win.webContents.executeJavaScript(script);
+          const renameSetup = await win.webContents.executeJavaScript(
+            '(async () => {' +
+            'const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));' +
+            'const out={stage:"open"};' +
+            `await window.__openPath(${JSON.stringify(sourceFile)});` +
+            'out.stage="model";const model=window.__editor.getModel();' +
+            'out.before={active:window.__activeTabName(),uri:model&&model.uri.toString(),lines:model&&model.getLineCount()};' +
+            `model.setValue(${JSON.stringify(validSource)});` +
+            'const readyAt=Date.now();while(Date.now()-readyAt<30000&&!window.__clangdModelReady())await sleep(50);' +
+            'out.stage="position";out.after={active:window.__activeTabName(),uri:window.__editor.getModel()&&window.__editor.getModel().uri.toString(),lines:window.__editor.getModel()&&window.__editor.getModel().getLineCount()};' +
+            'window.__editor.setPosition({lineNumber:7,column:6});window.__editor.focus();' +
+            'out.stage="rename";' +
+            'window.__editor.trigger("clangd-test","editor.action.rename",{});' +
+            'const currentInput=()=>[...document.querySelectorAll(".rename-input")].find(input=>input.offsetParent!==null&&input.value);' +
+            'const started=Date.now();while(Date.now()-started<5000&&!currentInput())await sleep(50);' +
+            'out.opened=!!currentInput();return out;' +
+            '})().catch(error=>({error:String(error),stack:error&&error.stack}))'
+          );
+          result.renameSetup = renameSetup;
+          if (renameSetup && renameSetup.opened) {
+            result.renameFocus = await win.webContents.executeJavaScript(
+              '(() => {' +
+              'const input=[...document.querySelectorAll(".rename-input")].find(node=>node.offsetParent!==null&&node.value);' +
+              'if(!input)return {found:false};input.focus();input.select();' +
+              'return {found:true,active:document.activeElement===input,value:input.value};' +
+              '})()'
+            );
+            win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'A', modifiers: ['control'] });
+            win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'A', modifiers: ['control'] });
+            win.webContents.insertText('applied_local_helper');
+            await new Promise((resolve) => setTimeout(resolve, 150));
+            result.renameInputValue = await win.webContents.executeJavaScript(
+              '[...document.querySelectorAll(".rename-input")].find(node=>node.offsetParent!==null)?.value || ""'
+            );
+            win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
+            win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
+            await new Promise((resolve) => setTimeout(resolve, 1200));
+            result.renameLines = await win.webContents.executeJavaScript(
+              '(() => {' +
+              `const target=${JSON.stringify(sourceFile.replace(/\\/g, '/').toLowerCase())};` +
+              'const model=monaco.editor.getModels().find(m=>String(m.uri.fsPath||"").replace(/\\\\/g,"/").toLowerCase()===target);' +
+              'return model&&model.getLineCount()>=18?[model.getLineContent(7),model.getLineContent(18)]:[];' +
+              '})()'
+            );
+          } else {
+            result.renameLines = [];
+          }
+          result.renameApplied = result.renameLines.length === 2 &&
+            result.renameLines.every((line) => line.includes('applied_local_helper'));
+          const manager = getLanguageManager();
+          const previousProcess = manager.process;
+          const previousPid = previousProcess && previousProcess.pid;
+          result.crashRecovery = {
+            previousPid: previousPid || null,
+            restarted: false,
+            readyMs: null,
+            status: manager.currentStatus()
+          };
+          if (previousProcess && previousPid) {
+            const restartStarted = Date.now();
+            previousProcess.kill();
+            while (Date.now() - restartStarted < 15000) {
+              await new Promise((resolve) => setTimeout(resolve, 100));
+              if (
+                manager.ready &&
+                manager.process &&
+                manager.process.pid &&
+                manager.process.pid !== previousPid
+              ) {
+                result.crashRecovery.restarted = true;
+                result.crashRecovery.readyMs = Date.now() - restartStarted;
+                break;
+              }
+            }
+            result.crashRecovery.status = manager.currentStatus();
+            if (result.crashRecovery.restarted) {
+              result.crashRecovery.completion = await win.webContents.executeJavaScript(
+                '(async () => {' +
+                'const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));' +
+                `await window.__openPath(${JSON.stringify(sourceFile)});` +
+                `const valid=${JSON.stringify(validSource)};` +
+                'const model=window.__editor.getModel();' +
+                'model.setValue(valid.replace("values[0].first = 3;","values[0].fi"));' +
+                'const started=Date.now();while(Date.now()-started<15000&&!window.__clangdModelReady())await sleep(50);' +
+                'const line=model.getLineContent(15);' +
+                'return window.__clangdComplete(15,line.length+1);' +
+                '})()'
+              );
+            }
+          }
+          const localRenameResources = new Set((result.localRename || []).map((edit) => (
+            edit.resource && (edit.resource.path || edit.resource.external || edit.resource._formatted)
+          )).filter(Boolean));
+          const externalRenameResources = new Set((result.externalRename || []).map((edit) => (
+            edit.resource && (edit.resource.path || edit.resource.external || edit.resource._formatted)
+          )).filter(Boolean));
+          const checks = {
+            ready: result.status && result.status.state === 'ready',
+            badge: result.badge && /\bready\b/.test(result.badge.className || ''),
+            gccCompatibility: Array.isArray(result.initialMarkers) && result.initialMarkers.length === 0,
+            hover: !!result.hover,
+            definition: Array.isArray(result.definition) && result.definition.length > 0,
+            references: Array.isArray(result.references) && result.references.length >= 2,
+            signature: !!(result.signature && result.signature.signatures && result.signature.signatures.length),
+            externalDefinition: Array.isArray(result.externalDefinition) && result.externalDefinition.length > 0,
+            definitionOpened: result.definitionOpened === path.basename(headerFile),
+            firstCompletion: Array.isArray(result.firstCompletion) &&
+              result.firstCompletion.some((item) => item.label === 'first' && item.insertText === 'first'),
+            secondCompletion: Array.isArray(result.secondCompletion) &&
+              result.secondCompletion.some((item) => item.label === 'second' && item.insertText === 'second'),
+            unsavedCompletion: Array.isArray(result.unsavedCompletion) &&
+              result.unsavedCompletion.some((item) => item.label === 'first' && item.insertText === 'first'),
+            localRename: Array.isArray(result.localRename) &&
+              result.localRename.length >= 2 &&
+              localRenameResources.size === 1,
+            externalRename: Array.isArray(result.externalRename) &&
+              result.externalRename.length >= 2 &&
+              externalRenameResources.size >= 2,
+            renameApplied: result.renameApplied === true,
+            crashRecovery: result.crashRecovery.restarted === true &&
+              result.crashRecovery.status &&
+              result.crashRecovery.status.state === 'ready' &&
+              Array.isArray(result.crashRecovery.completion) &&
+              result.crashRecovery.completion.some((item) => (
+                item.label === 'first' && item.insertText === 'first'
+              ))
+          };
+          result.checks = checks;
+          const failedChecks = Object.entries(checks).filter(([, passed]) => !passed).map(([name]) => name);
+          fs.writeFileSync(CLANGD_TEST_PATH, JSON.stringify(result, null, 2), 'utf8');
+          console.log('CLANGD_TEST_DONE ' + JSON.stringify({
+            state: result.status && result.status.state,
+            initialMarkers: result.initialMarkers && result.initialMarkers.length,
+            first: result.firstCompletion && result.firstCompletion.some((item) => item.label === 'first'),
+            second: result.secondCompletion && result.secondCompletion.some((item) => item.label === 'second'),
+            unsaved: result.unsavedCompletion && result.unsavedCompletion.some((item) => item.label === 'first'),
+            failedChecks
+          }));
+          await manager.stop(false);
+          app.exit(failedChecks.length ? 2 : 0);
+        } catch (error) {
+          fs.writeFileSync(CLANGD_TEST_PATH, JSON.stringify({ error: String(error), stack: error && error.stack }, null, 2));
+          console.log('CLANGD_TEST_ERROR ' + String(error));
+          app.exit(2);
+        } finally {
+          if (ownsSource) {
+            try { fs.unlinkSync(sourceFile); } catch { /* 测试源文件可能已被清理。 */ }
+          }
+          if (ownsHeader) {
+            try { fs.unlinkSync(headerFile); } catch { /* 测试头文件可能已被清理。 */ }
+          }
+          try { fs.rmdirSync(testDir); } catch { /* 只删除确认为空的测试目录。 */ }
+        }
+      });
       return;
     }
     if (BACKGROUND_TEST_PATH) {
@@ -2761,6 +3138,7 @@ if (!gotLock) {
           'const out = {};' +
           'try {' +
           `await window.__openPath(${JSON.stringify(uiTestFile)});` +
+          'out.clangdStatus = window.__clangdStatus ? window.__clangdStatus() : null;' +
           `const compile = await window.editorAPI.compile(${JSON.stringify(uiTestFile)});` +
           'out.compileOk = compile.ok;' +
           'out.compileOutput = String(compile.output).slice(0, 300);' +
@@ -3593,4 +3971,15 @@ if (!gotLock) {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('before-quit', () => {
+  cleanupActiveLint();
+  if (languageManager) languageManager.stop(false);
+});
+
+process.on('exit', () => {
+  cleanupActiveLint();
+  // app.exit() 会跳过 Electron 的 before-quit；测试/截图模式也要清空内部文档清单。
+  if (languageManager) languageManager.stop(false);
 });

@@ -1,10 +1,10 @@
-# CppEditor 项目状态文档（v1.0）
+# CppEditor 项目状态文档（v1.2）
 
 > 用途：在新对话/上下文压缩后快速恢复项目上下文。代码是唯一权威来源，本文档描述架构、功能、踩坑记录与测试方法。
 
 ## 一、项目概述
 
-**CppEditor**：面向算法竞赛选手的 C++ 桌面代码编辑器（Electron + Monaco Editor），v1.0 已定型。
+**CppEditor**：面向算法竞赛选手的 C++ 桌面代码编辑器（Electron + Monaco Editor），当前包含对拍与 clangd 语义功能。
 
 - 位置：`C:\Users\cl727\Documents\Codex\2026-07-31\new-chat\outputs\CppEditor`
 - 启动：双击桌面 `CppEditor` 快捷方式 / `run.bat` / `npm start`
@@ -16,6 +16,7 @@
 | 文件 | 职责 |
 | --- | --- |
 | `main.js` | Electron 主进程：窗口、菜单、本地静态服务器、背景路径解析/资源路由、companion 监听、编译/测试/提交/语法检查 IPC、PCH 生成、测试分支 |
+| `clangd-manager.js` | clangd 生命周期与 LSP framing：GCC 环境查询、内部 compilation database、文档同步、请求超时/取消、诊断事件、崩溃重启 |
 | `gdb-debugger.js` | GDB/MI 控制器：协议解析、断点/执行控制、栈帧与作用域变量、var-object 容器展开、信号异常分类 |
 | `preload.js` | contextBridge 暴露 `window.editorAPI`（全部 IPC） |
 | `src/index.html` | 界面骨架（标题栏、活动栏、侧边栏视图、编辑区、底部面板、弹窗容器） |
@@ -23,16 +24,21 @@
 | `src/renderer.js` | 渲染逻辑：标签页、文件树、测试系统、终端、补全初始化、CF 提交、companion 导入绑定 |
 | `src/background.js` | 原生背景控制器：五区域背景层、即时预览、设置弹窗、轮播/随机/暂停/下一张 |
 | `src/completions.js` | C++ 补全提供器（关键字/头文件/STL 表/用户符号/片段） |
+| `src/clangd-client.js` | Monaco ↔ clangd 客户端：completion/signature/hover/definition/references、文档版本同步、markers 与 URI 映射 |
 | `cf-utils.js` | Codeforces 纯函数（Cookie/语言/CSRF/URL 解析），可独立 node 测试 |
 | `codeforces-browser.js` | Codeforces Chromium 持久会话、Cloudflare 验证、原生表单提交与 API 请求 |
 | `runner-helper.c` | 迷你评测器（C 程序，g++ 编译）：抑制崩溃弹窗、超时强杀、Job Object 峰值内存、stderr 重定向 |
 | `samples/main.cpp` | 示例文件 |
 | `icon.ico` | 应用图标（桌面快捷方式与窗口使用） |
 | `run.bat` | 启动脚本（见踩坑记录） |
+| `tools/clangd/` | 离线 clangd 22.1.0 运行时、版本说明及 Apache-2.0 WITH LLVM-exception 许可证 |
 
 ## 三、核心架构
 
 - **静态服务器**：主进程起 http server（127.0.0.1 随机端口），`/vs/*` 映射到 `node_modules/monaco-editor/min/vs`，页面用 AMD `require(['vs/editor/editor.main'])` 加载 Monaco。**`/vs/*` 映射目标是 `min/vs` 目录（含 vs 层），不是 min 本身**。
+- **语义语言服务**：渲染层 `src/clangd-client.js` 注册 Monaco completion/signature/hover/definition/reference provider，通过 preload IPC 请求主进程 `ClangdManager`；主进程以标准 LSP `Content-Length` 帧直连 clangd stdin/stdout。未引入 WebSocket、`monaco-languageclient` 或打包器。
+- **GCC/clangd 分工**：GCC 是唯一正式编译器与「问题」面板权威诊断；clangd 负责编辑期语义能力与即时 markers。GCC 完成某个模型版本的检查后，同版本 clangd 诊断会被版本闸门挡住，避免波浪线重复；继续编辑产生新版本后，clangd 即时诊断重新生效。clangd ready 前/不可用时 `src/completions.js` 提供完整兜底，ready 后仍保留竞赛片段。
+- **编译环境同步**：启动时运行当前 `g++.exe -dumpmachine` 与 `g++.exe -E -x c++ -v -`，动态取得 target 和全部系统 include；在 `%APPDATA%\CppEditor\clangd\compile-db\compile_commands.json` 生成内部编译数据库，不污染题目目录，也不写 `.clangd`/`compile_flags.txt`。
 - **背景资源**：`background:getSettings/setSettings/previewSettings` 统一归一化配置并展开文件夹、`~`、环境变量和 `file://`；本地背景通过随机端口静态服务器的 `/background-asset/<base64url-path>/<name>` 只读路由加载，渲染层不直接访问文件系统。
 - **评测器协议**：`runner-helper.exe <timeout_ms> <memory_limit_bytes|0> <stdin_file> <stdout_file> <stderr_file> <exe>`；stdout 协议行：`TIMEOUT`、`MEMORY_LIMIT`、`PEAK_MEMORY <bytes>`；退出码 = 子进程退出码。评测器按源码 mtime 自动重编译（`-lpsapi`），使用 Job Object 统计并限制整个进程树的峰值内存。
 - **companion 监听**：启动时绑定 competitive-companion 全部默认端口：1327/4244/6174/10042/10043/10045/27121；POST JSON（name/url/group/timeLimit/memoryLimit/tests）→ `companion:problem` 事件 → 渲染层导入。
@@ -41,6 +47,7 @@
   - `cppeditor-settings.json`：`codeforces`（jsessionid/workspace/problems 绑定表）、`compile`（编译选项）、`runMode`、`background`（原生背景）
   - `test-cases.json`：按**文件绝对路径**键存 `{ cases:[{name,input,expected}], problem:{name,group,url,timeLimitMs,memoryLimit} }`
   - `runner-helper.exe`：评测器缓存
+  - `clangd/compile-db/compile_commands.json`：按当前已打开文档与 g++ 设置生成的内部 clangd 编译数据库
 
 ## 四、功能清单
 
@@ -51,6 +58,9 @@
 - `all` 片段 → `${1:vec}.begin(), ${1:vec}.end()`（联动占位符，Tab 改名；占位符编辑期间不弹补全，见踩坑记录）
 - 实时语法检查：防抖 800ms → `g++ -fsyntax-only`（写入临时文件，带 `-I 源目录`），错误红/警告黄细波浪线 + 底部「问题」面板（点击跳转，标签带数量）
 - 自动保存：每 30s 静默保存所有已修改且有磁盘路径的标签页（不弹提示）；关闭整个编辑器前同样静默保存全部脏文件，无需确认弹窗；未命名（untitled-N）标签页无磁盘路径，不参与自动保存
+- clangd：离线捆绑 22.1.0；语义补全、signature help、hover、definition、references、rename、diagnostics；函数补全只插入函数名，不强塞参数模板，随后由 signature help 接手
+- clangd 文档生命周期与 Monaco model 同步：open/change（75ms 防抖）/save/close；未保存 model 映射到系统临时目录下的虚拟 file URI，但不创建实体临时源码
+- 跨文件定义跳转通过 Monaco editor opener 自动读取目标源码/头文件并打开新标签页；Windows file URI 按盘符大小写与斜杠归一化匹配
 
 ### 测试系统（左侧「测试」视图，F6）
 - 用例：添加（弹窗）、**编辑（✎）**、删除、单跑、批量跑；测试后仅 AC 收起，WA / TLE / RE 自动展开
@@ -132,6 +142,12 @@
 12. **Monaco 背景透明**：背景层不能放进 Monaco 内部 DOM；编辑器背景启用时用独立 `#background-editor` 层，并通过 `body.cpp-bg-editor-active` 把 `.monaco-editor/.monaco-editor-background/.margin` 设为透明。禁用时必须移除 body 状态类，不能永久改 `THEME`，否则无背景时也会透出窗口底色。
 13. **CF 提交确认**：Codeforces 提交后可能保持原 `/submit` 地址，不能只用 pathname / `performance.timeOrigin` 判断成功。必须在点击前启用 CDP `Network`，跟踪对应 POST 的 response；HTTP 已响应但没有明确表单错误时转入 `contest.status` 轮询，并优先用响应 `Date` 头校准提交时间。
 14. **欢迎页点击层级**：编辑器宿主为保证背景层叠放顺序使用明确的 `z-index`；欢迎页必须保持更高层级，否则 Monaco 容器会覆盖“打开文件/打开文件夹”按钮并拦截点击。
+15. **clangd 参数兼容**：捆绑的 clangd 22.1.0 不支持 `--config-file`；completion 数量参数是 `--limit-results`，不是 `--completion-limit`。不要凭旧文章拼启动参数，修改后必须直接运行捆绑二进制验证。
+16. **MinGW 标准库发现**：只传 `--query-driver` 或 fallback flags 不能稳定找到 `bits/stdc++.h` 与 GCC builtin headers；当前实现从实际 `g++.exe -v` 提取全部 include 并写入内部 compilation database。`--query-driver` 与显式 target 的组合在此 MinGW 上还会产生驱动查询噪声，因此不使用。
+17. **clangd 文档就绪**：LSP initialize 完成不代表 AST 已解析；首次 `bits/stdc++.h` 文件约需 2~6 秒。内置补全必须保持到当前模型对应版本的 diagnostics 到达，不能只看全局 ready。diagnostics 的 URI 在 Windows 可能改变盘符大小写，匹配前必须按 fsPath 归一化。
+18. **未保存文件**：clangd 只接受 `file:` URI，直接发送 Monaco 的 `inmemory:`/`untitled:` 会被拒绝。客户端将其映射到系统临时目录下的虚拟 file URI（不创建源码）；内容变化后必须等待同版本 diagnostics，避免空文档旧回执冒充新版本就绪。
+19. **GCC 扩展差异**：MinGW GCC 默认接受 VLA，而 clangd/Clang 会发 `-Wvla-cxx-extension` 并连带两条 note；语言服务固定加入 `-Wno-vla-cxx-extension`，正式警告仍由 GCC `-Wall/-Wextra` 决定。
+20. **函数补全体验**：clangd detailed completion 默认返回 `name(${1:args})` snippet。CppEditor 的既定行为是只补函数名，因此 Function/Method/Constructor 候选在 Monaco 映射层剥掉调用模板，再由 `signatureHelp` 在用户输入 `(`、`,` 时显示参数。
 
 ## 六、测试体系（main.js 命令行 flag，electron 启动即自动执行并退出）
 
@@ -154,6 +170,7 @@
 | `--debug-test` + `--debug-test-file`（可加 `--debug-test-shot`） | 真实 GDB 断点、作用域生命周期、step/finish/next、STL 展开/悬浮、SIGSEGV 行号与异常 UI |
 | `--background-test`（可加 `--background-test-shot`） | 隔离配置下验证五区域、本地目录递归、环境变量/file/Data URL、轮播/下一张/暂停、逐图样式、设置弹窗、持久化合并与禁用恢复；截图同时生成主界面和 `-modal` 设置页 |
 | `--stress-test=<结果文件>` | 隔离临时题目验证辅助文件创建、AC/WA/CE/RE/TLE/MLE、手动停止与关闭本题后清空 |
+| `--clangd-test=<结果文件>`（可选 `--clangd-test-file=<固定测试源>`） | 真实 Electron + 捆绑 clangd：状态徽章、零误诊断、bits/PBDS/GCC 扩展、大数组、completion/signature/hover/definition/references、跨头文件打开、未保存文件，以及强制终止 clangd 后的新进程自动恢复 |
 | `--screenshot` + `--sample` | 截图（像素验证用） |
 
 ## 七、快捷键
@@ -219,6 +236,7 @@ F5 编译运行 · F6 运行全部测试 · F7/Shift+F7 开始继续/暂停调�
 ### 回归测试
 - `--ui-test`：新增断言 `myfunc`（用户函数）与 `std::sort` 接受后不插入 `(`
 - `--bind-test`：新增 AtCoder / QOJ 题库 / QOJ 比赛 / 杭电新版 companion 导入、文件落盘与重复导入复用断言（建议用 `--user-data-dir=<临时目录>` 隔离持久化设置）
+- `--clangd-test`：2026-09-11 实测捆绑 clangd 22.1.0 + MinGW GCC 15.2.0；`bits/stdc++.h`、PBDS、`__int128`、`__builtin_popcount`、`#pragma GCC optimize`、VLA、`int[200005]`、`vector<int>[200005]` 均可解析，初始 diagnostics 为 0；工作集约 86 MB。
 
 ### 启动与导入体验优化（v1.1）
 - **冷启动不“假死”**：UI 事件绑定提前到 Monaco 加载完成之前（`wireUi` / `initApp` 拆分），加载期间点击按钮会提示“编辑器正在加载”，不再点了没反应；`__appReady` 只在编辑器真正就绪后置真

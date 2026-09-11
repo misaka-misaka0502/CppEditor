@@ -32,6 +32,11 @@ const state = {
   outputVisible: false,
   compilerPath: null,
   compilerVersion: '',
+  language: {
+    client: null,
+    status: { state: 'idle', message: '等待打开 C++ 文件', version: '', path: null },
+    diagnostics: new Map()
+  },
   runMode: 'panel',
   sanitizerAvailable: null,
   autoSaving: false,
@@ -689,6 +694,11 @@ async function finalizeSave(tab, res, opts) {
   renderTabs();
   updateStatusFile(tab);
   updateWindowTitle();
+  if (state.language.client) {
+    state.language.client.saveModel(tab.model).catch((error) => {
+      console.debug('[clangd] didSave unavailable:', error && error.message ? error.message : error);
+    });
+  }
   if (!opts.silent) toast('已保存 ' + tab.name, 'ok');
   return true;
 }
@@ -725,6 +735,11 @@ async function saveAllDirty({ silent = true } = {}) {
 
 // ---------- 打开文件 / 文件夹 ----------
 async function openFilePath(p) {
+  const existing = state.tabs.find((tab) => tab.path && sameFilePath(tab.path, p));
+  if (existing) {
+    activateTab(existing.key);
+    return existing;
+  }
   const data = await window.editorAPI.readFile(p);
   if (!data) return;
   if (data.error) {
@@ -732,6 +747,7 @@ async function openFilePath(p) {
     return;
   }
   addTab(data.path, data.name, data.content);
+  return state.tabs.find((tab) => tab.path && sameFilePath(tab.path, data.path)) || null;
 }
 
 async function openFileDialog() {
@@ -1818,12 +1834,17 @@ function scheduleLint(model) {
 async function runLint(model) {
   if (!model || model.isDisposed()) return;
   const seq = ++state.lint.seq;
+  const modelVersion = model.getVersionId();
   const file = model.uri ? model.uri.fsPath : null;
   const content = model.getValue();
   setProblemsState('正在检查语法…', 'checking');
   const res = await window.editorAPI.checkSyntax(file, content);
-  if (seq !== state.lint.seq || model.isDisposed()) return; // 丢弃过期结果
-  state.lint.lastChecked.set(model.id, model.getVersionId());
+  if (
+    seq !== state.lint.seq ||
+    model.isDisposed() ||
+    model.getVersionId() !== modelVersion
+  ) return; // 丢弃其他模型或旧内容的过期结果
+  state.lint.lastChecked.set(model.id, modelVersion);
   applyLintMarkers(model, res);
   renderProblems(model, res);
 }
@@ -1860,6 +1881,8 @@ function applyLintMarkers(model, res) {
       });
     }
   }
+  // clangd 负责输入后的即时反馈；GCC 结果到达后由唯一权威诊断接管，避免双层波浪线。
+  if (res && !res.error) monaco.editor.setModelMarkers(model, 'clangd', []);
   monaco.editor.setModelMarkers(model, 'cpp-syntax', markers);
 }
 
@@ -3445,6 +3468,54 @@ async function selectCompiler() {
   return false;
 }
 
+function updateLanguageStatus(status) {
+  state.language.status = status || state.language.status;
+  const badge = $('sb-clangd');
+  if (!badge) return;
+  const current = state.language.status;
+  const kind = current.state || 'idle';
+  badge.className = 'sb-item clangd ' + kind;
+  if (kind === 'ready') {
+    badge.textContent = 'clangd ' + (current.version || '就绪');
+  } else if (kind === 'starting') {
+    badge.textContent = 'clangd 启动中';
+  } else if (kind === 'unavailable') {
+    badge.textContent = 'clangd 未安装';
+  } else if (kind === 'error') {
+    badge.textContent = 'clangd 异常';
+  } else if (kind === 'disabled') {
+    badge.textContent = 'clangd 已关闭';
+  } else {
+    badge.textContent = 'clangd 等待';
+  }
+  badge.title = (current.message || 'clangd 语义补全') +
+    (current.path ? '\n' + current.path : '') +
+    (kind === 'unavailable' ? '\n点击选择 clangd.exe' : '\n点击重新启动语言服务');
+}
+
+async function selectClangd() {
+  const res = await window.editorAPI.selectClangd();
+  if (!res || res.canceled) return false;
+  if (res.error) {
+    toast('clangd 设置失败：' + res.error, 'error');
+    return false;
+  }
+  toast('clangd 已设置：' + (res.version || res.path), 'ok');
+  const status = await window.editorAPI.getLanguageStatus();
+  updateLanguageStatus(status);
+  return true;
+}
+
+async function restartLanguageService() {
+  updateLanguageStatus({ ...state.language.status, state: 'starting', message: '正在重新启动 clangd…' });
+  try {
+    await window.editorAPI.restartLanguageService();
+  } catch (error) {
+    toast('clangd 重启失败：' + (error && error.message ? error.message : error), 'error');
+  }
+  updateLanguageStatus(await window.editorAPI.getLanguageStatus());
+}
+
 // ---------- 编译选项 ----------
 function refreshCompileBadge() {
   const s = state.compileSettings;
@@ -4322,6 +4393,9 @@ function runCommand(cmd, arg) {
     case 'select-compiler':
       selectCompiler();
       break;
+    case 'select-clangd':
+      selectClangd();
+      break;
     case 'compile-settings':
       openCompileSettingsModal().then((settings) => {
         if (settings) saveCompileSettings(settings);
@@ -4418,6 +4492,10 @@ function wireUi() {
     hideMoreMenu();
     selectCompiler();
   });
+  $('mm-clangd').addEventListener('click', () => {
+    hideMoreMenu();
+    selectClangd();
+  });
   $('mm-background').addEventListener('click', () => {
     hideMoreMenu();
     window.CppBackground.openSettings();
@@ -4437,6 +4515,10 @@ function wireUi() {
   $('mm-mode-console').addEventListener('click', () => {
     hideMoreMenu();
     window.editorAPI.setRunMode('console');
+  });
+  $('sb-clangd').addEventListener('click', () => {
+    if (state.language.status.state === 'unavailable') selectClangd();
+    else restartLanguageService();
   });
   document.addEventListener('click', (e) => {
     if (!e.target.closest('#more-menu')) hideMoreMenu();
@@ -4577,7 +4659,10 @@ function wireUi() {
   loadTestsStore().then(() => loadCasesForActiveTab());
 
   // 测试/截图钩子
-  window.__openPath = openFilePath;
+  window.__openPath = async (p) => {
+    const tab = await openFilePath(p);
+    return tab ? { key: tab.key, name: tab.name, path: tab.path } : null;
+  };
   window.__openFolder = loadFolder;
   window.__startProgram = (exePath, cwd) => runInPanel(exePath, cwd);
   window.__lintNow = (model) => runLint(model || state.editor.getModel());
@@ -4621,9 +4706,11 @@ function wireUi() {
   window.__folderRoot = () => state.folderRoot;
   window.__showView = (v) => showSidebarView(v);
   window.__tree = { newFileAt, newFolderAt, renameNode, deleteNode };
-  window.__openBinding = (url) => {
+  window.__openBinding = async (url) => {
     const b = state.cf.bindings.get(url);
-    return b ? openFilePath(b.path) : null;
+    if (!b) return null;
+    const tab = await openFilePath(b.path);
+    return tab ? { key: tab.key, name: tab.name, path: tab.path } : null;
   };
   window.__forceCloseTabs = () => {
     for (const t of state.tabs) {
@@ -4691,6 +4778,45 @@ function wireUi() {
   });
   window.__saveAllDirty = (opts) => saveAllDirty(opts);
   window.__dirtyCount = () => state.tabs.filter((t) => t.dirty).length;
+  window.__clangdStatus = () => (
+    state.language.client ? state.language.client.status() : { state: 'unavailable' }
+  );
+  window.__clangdModelReady = () => {
+    const model = state.editor && state.editor.getModel();
+    return !!(model && state.language.client && state.language.client.isModelReady(model));
+  };
+  window.__clangdComplete = async (lineNumber, column) => {
+    const model = state.editor && state.editor.getModel();
+    if (!model || !state.language.client) return [];
+    const suggestions = await state.language.client.complete(model, { lineNumber, column });
+    return suggestions.map((item) => ({
+      label: typeof item.label === 'string' ? item.label : item.label && item.label.label,
+      detail: item.detail || '',
+      insertText: item.insertText || ''
+    }));
+  };
+  window.__clangdRequest = async (method, lineNumber, column, extra) => {
+    const model = state.editor && state.editor.getModel();
+    if (!model || !state.language.client) return null;
+    const params = {
+      textDocument: { uri: '' },
+      position: {
+        line: Math.max(0, Number(lineNumber || 1) - 1),
+        character: Math.max(0, Number(column || 1) - 1)
+      },
+      ...(extra || {})
+    };
+    return state.language.client.request(model, method, params, 12000);
+  };
+  window.__clangdRename = async (lineNumber, column, newName) => {
+    const model = state.editor && state.editor.getModel();
+    if (!model || !state.language.client) return [];
+    return state.language.client.rename(model, { lineNumber, column }, newName);
+  };
+  window.__clangdMarkers = () => {
+    const model = state.editor && state.editor.getModel();
+    return model ? monaco.editor.getModelMarkers({ owner: 'clangd', resource: model.uri }) : [];
+  };
   window.__debugStart = () => startDebugging();
   window.__debugStop = () => stopDebugging();
   window.__debugAction = (action) => runDebugAction(action);
@@ -4714,10 +4840,70 @@ function wireUi() {
   }, AUTOSAVE_INTERVAL_MS);
 }
 
-function initApp() {
+async function initApp() {
   monaco.editor.defineTheme('cpp-dark', THEME);
   state.editor = monaco.editor.create($('editor-host'), EDITOR_OPTIONS);
   window.__editor = state.editor;
+  monaco.editor.registerEditorOpener({
+    openCodeEditor: async (_source, resource, selectionOrPosition) => {
+      if (!resource || resource.scheme !== 'file') return false;
+      await openFilePath(resource.fsPath);
+      const tab = state.tabs.find((candidate) => (
+        candidate.path && sameFilePath(candidate.path, resource.fsPath)
+      ));
+      if (!tab) return false;
+      if (tab.key !== state.activeKey) activateTab(tab.key);
+      if (selectionOrPosition && selectionOrPosition.startLineNumber) {
+        state.editor.setSelection(selectionOrPosition);
+        state.editor.revealRangeInCenter(selectionOrPosition);
+      } else if (selectionOrPosition && selectionOrPosition.lineNumber) {
+        state.editor.setPosition(selectionOrPosition);
+        state.editor.revealPositionInCenter(selectionOrPosition);
+      }
+      state.editor.focus();
+      return true;
+    }
+  });
+  let languageScratchDirectory = '';
+  try {
+    languageScratchDirectory = await window.editorAPI.getLanguageScratchDirectory();
+  } catch {
+    /* 旧版主进程下仍可为已保存文件提供 clangd。 */
+  }
+  state.language.client = window.initClangdClient(monaco, {
+    api: window.editorAPI,
+    scratchDirectory: languageScratchDirectory,
+    ensureModel: async (resource) => {
+      if (!resource || resource.scheme !== 'file') return null;
+      let tab = state.tabs.find((candidate) => (
+        candidate.path && sameFilePath(candidate.path, resource.fsPath)
+      ));
+      let model = tab && tab.model;
+      if (model && !model.isDisposed()) return model;
+      const originalKey = state.activeKey;
+      await openFilePath(resource.fsPath);
+      tab = state.tabs.find((candidate) => (
+        candidate.path && sameFilePath(candidate.path, resource.fsPath)
+      ));
+      model = tab && tab.model;
+      if (originalKey && state.tabs.some((tab) => tab.key === originalKey)) {
+        activateTab(originalKey);
+      }
+      return model && !model.isDisposed() ? model : null;
+    },
+    onStatus: updateLanguageStatus,
+    shouldApplyDiagnostics: (model, payload) => {
+      const gccVersion = state.lint.lastChecked.get(model.id) || 0;
+      const clangdVersion = Number(payload && payload.version);
+      const checkedVersion = Number.isFinite(clangdVersion)
+        ? clangdVersion
+        : model.getVersionId();
+      return checkedVersion > gccVersion;
+    },
+    onDiagnostics: (model, diagnostics) => {
+      state.language.diagnostics.set(model.uri.toString(), diagnostics);
+    }
+  });
 
   state.editor.onDidChangeCursorPosition(updatePos);
   state.editor.onDidChangeModel(() => {
@@ -4748,7 +4934,14 @@ function initApp() {
     }
   });
 
-  initCppCompletions(monaco, () => state.editor);
+  initCppCompletions(
+    monaco,
+    () => state.editor,
+    () => !!(
+      state.language.client &&
+      state.language.client.isModelReady(state.editor && state.editor.getModel())
+    )
+  );
   registerDebugHoverProvider();
   // 窗口尺寸变化（含最大化）后强制重新布局，避免比例失调
   window.addEventListener('resize', () => {

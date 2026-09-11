@@ -374,7 +374,7 @@ const STL_MEMBER_TYPES = [
   'complex', 'thread', 'mutex', 'atomic'
 ];
 
-function initCppCompletions(monaco, getEditor) {
+function initCppCompletions(monaco, getEditor, isSemanticReady) {
   function isInSnippet() {
     try {
       const ed = getEditor ? getEditor() : null;
@@ -536,6 +536,7 @@ function initCppCompletions(monaco, getEditor) {
         position.lineNumber, word.endColumn
       );
       const suggestions = [];
+      const semanticReady = !!(isSemanticReady && isSemanticReady());
 
       // 1) #include <...> / "...": 头文件补全
       const incMatch = /^\s*#include\s*([<"])([\w./]*)$/.exec(before);
@@ -560,7 +561,7 @@ function initCppCompletions(monaco, getEditor) {
 
       // 2) std:: 前缀：已包含头文件中的符号
       const stdMatch = /std::([A-Za-z_]\w*)?$/.exec(before);
-      if (stdMatch) {
+      if (stdMatch && !semanticReady) {
         const prefix = stdMatch[1] || '';
         const range = prefix
           ? new monaco.Range(position.lineNumber, position.column - prefix.length, position.lineNumber, position.column)
@@ -582,8 +583,10 @@ function initCppCompletions(monaco, getEditor) {
       }
 
       // 3) STL 成员补全：根据变量声明推断容器类型，不依赖成员名此前出现过。
-      const members = memberSuggestions(model, position, before);
-      if (members) return { suggestions: members };
+      if (!semanticReady) {
+        const members = memberSuggestions(model, position, before);
+        if (members) return { suggestions: members };
+      }
 
       // 输入 >、<、: 等字符后（非 include / std:: 语境）不弹补全，避免误触 Enter 应用
       const lastChar = before.length > 0 ? before[before.length - 1] : '';
@@ -593,16 +596,18 @@ function initCppCompletions(monaco, getEditor) {
 
       const prefix = word.word;
 
-      // 4) 关键字
-      for (const kw of CPP_KEYWORDS) {
-        if (!kw.startsWith(prefix)) continue;
-        pushItem(suggestions, kw, monaco.languages.CompletionItemKind.Keyword, kw, '', 'C++ 关键字', '2' + kw);
-      }
+      if (!semanticReady) {
+        // 4) 关键字
+        for (const kw of CPP_KEYWORDS) {
+          if (!kw.startsWith(prefix)) continue;
+          pushItem(suggestions, kw, monaco.languages.CompletionItemKind.Keyword, kw, '', 'C++ 关键字', '2' + kw);
+        }
 
-      // 5) 类型
-      for (const t of CPP_TYPES) {
-        if (!t.startsWith(prefix)) continue;
-        pushItem(suggestions, t, monaco.languages.CompletionItemKind.TypeParameter, t, '', 'C++ 类型', '3' + t);
+        // 5) 类型
+        for (const t of CPP_TYPES) {
+          if (!t.startsWith(prefix)) continue;
+          pushItem(suggestions, t, monaco.languages.CompletionItemKind.TypeParameter, t, '', 'C++ 类型', '3' + t);
+        }
       }
 
       // 6) 代码片段
@@ -615,9 +620,12 @@ function initCppCompletions(monaco, getEditor) {
           insertTextRules: monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
           documentation: s.doc,
           detail: s.doc,
-          sortText: '4' + s.label
+          sortText: '0:' + s.label
         });
       }
+
+      // clangd 正常时，内置提供器只保留竞赛片段；其他候选交给语义服务。
+      if (semanticReady) return { suggestions };
 
       // 7) 已包含头文件中的 STL 函数/变量
       const stl = stdSymbols(model);

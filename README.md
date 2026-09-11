@@ -15,7 +15,7 @@
 - 可将文件或文件夹直接拖入窗口打开
 - **一键编译运行**（g++，F5），编译错误显示在输出面板，程序在独立控制台窗口运行（支持标准输入）
 - **集成终端**：程序直接在编辑器底部面板中运行，可在下方输入行与程序交互（支持 `cin` / `getline`），也可切换为独立控制台窗口
-- **代码自动补全**：C++ 关键字/类型、`#include <...>` 头文件、已包含头文件中的 STL 函数、当前与所有已打开文件中的变量/函数名、常用代码片段
+- **clangd 智能补全**：离线内置 clangd，提供类型感知补全、参数提示、悬浮类型、转到定义、查找引用与安全重命名；内置关键词/STL/用户符号补全会在 clangd 不可用时自动兜底，竞赛代码片段始终保留
 - **实时语法检查**：输入停顿后自动用 `g++ -fsyntax-only` 检查，错误处显示红色波浪线，下方「问题」面板实时列出错误与警告，点击可跳转
 - **竞赛测试系统**：样例/自定义用例批量测试（F6），自动对比期望输出并判定 AC/WA/TLE/RE，每次运行显示耗时，支持文件输入与大样例
 - **对拍系统**：按题目创建同目录的 `题名.gen.cpp` 数据生成器与 `题名.brute.cpp` 标准答案，自动循环生成数据并比较输出；发现 WA/RE/TLE/MLE 或编译错误时立即停在现场
@@ -50,6 +50,7 @@ npm start
 | `Ctrl+W` | 关闭标签页 |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 切换标签页 |
 | `Ctrl+F` | 查找 / 替换 |
+| `F2` | 语义重命名当前符号 |
 | `F5` | 编译并运行 |
 | `F6` | 运行全部测试 |
 | `F7` / `Shift+F7` | 开始或继续调试 / 暂停调试 |
@@ -75,6 +76,12 @@ npm start
 
 ## 代码补全
 
+- CppEditor 离线内置 clangd，无需另装 LLVM。打开 C++ 文件后状态栏会显示 `clangd 版本号`；初始化期间仍可使用原有内置补全。
+- clangd 提供真正理解类型的成员补全、参数提示、悬浮类型信息、转到定义、查找引用和 F2 语义重命名；转到其他源码或头文件时会自动在新标签页打开。
+- clangd 使用当前选中的 `g++.exe`、语言标准、自定义编译参数和 GCC 实际系统头文件路径，因此支持 MinGW 的 `bits/stdc++.h`、PBDS、`__int128`、GCC builtin 与常见竞赛写法。
+- 已保存与尚未保存的新文件都支持语义功能；未保存文件只使用系统临时目录中的虚拟 URI，不会写出临时源码文件。
+- GCC 仍是正式编译器和「问题」面板的最终诊断依据。clangd 诊断只用于编辑器内的即时波浪线，避免 Clang 与 GCC 差异影响正式判定。
+- 若希望改用其他版本，可在齿轮菜单或「运行」菜单选择 `clangd.exe`；点击状态栏 clangd 徽章可重新启动语言服务。
 - 输入 `#include <` 后自动提示常用头文件，并自动补全闭合 `>`。
 - 输入 `std::` 后提示当前文件已包含头文件中的函数/类型（如 `vector` 的 `push_back`、`string` 的 `substr` 等）。
 - 对已声明的 STL 对象输入 `.` 后会按变量类型提示成员函数；例如 `vector<int> values; values.pu` 首次输入即可补全 `push_back`，无需该名称先在文件中出现。
@@ -214,13 +221,16 @@ npm start
 ```text
 CppEditor/
 ├── main.js          # Electron 主进程（窗口、菜单、文件 IO、本地服务器）
+├── clangd-manager.js # clangd 进程、LSP 协议、GCC 编译环境同步
 ├── codeforces-browser.js # Chromium 会话中的 Codeforces 登录与原生表单提交
 ├── preload.js       # 安全桥接（contextBridge）
 ├── src/
 │   ├── index.html   # 应用界面
 │   ├── background.js # 原生背景控制器、轮播与设置弹窗
+│   ├── clangd-client.js # Monaco 语义提供器、文档同步与诊断标记
 │   ├── styles.css   # 深色主题样式
 │   └── renderer.js  # 编辑器逻辑（标签页、文件树、命令）
+├── tools/clangd/    # 离线 clangd 运行时与 LLVM 许可证
 └── samples/
     └── main.cpp     # 示例代码
 ```
@@ -228,4 +238,6 @@ CppEditor/
 ## 技术说明
 
 - 编辑器内核为 [Monaco Editor](https://microsoft.github.io/monaco-editor/)，提供专业的 C++ 语言支持。
+- 语义语言服务由 clangd 提供，主进程通过标准 LSP `Content-Length` 帧直接通信，不依赖 WebSocket、语言客户端框架或额外打包器。
+- CppEditor 不在题目目录写入 `.clangd` 或 `compile_flags.txt`；内部 `compile_commands.json` 位于 `%APPDATA%\CppEditor\clangd\compile-db`。
 - 文件以 UTF-8 读写；主进程通过 `ipcMain` 处理文件系统操作，渲染进程保持隔离。
