@@ -35,14 +35,16 @@ contextBridge.exposeInMainWorld('editorAPI', {
   getRunMode: () => ipcRenderer.invoke('app:getRunMode'),
   setRunMode: (mode) => ipcRenderer.invoke('settings:setRunMode', mode),
   checkSyntax: (file, content) => ipcRenderer.invoke('lint:check', { file, content }),
-  runTestCase: (exePath, cwd, input, timeLimitMs) =>
-    ipcRenderer.invoke('run:testCase', { exePath, cwd, input, timeLimitMs }),
+  runTestCase: (exePath, cwd, input, timeLimitMs, memoryLimitMB, runId) =>
+    ipcRenderer.invoke('run:testCase', { exePath, cwd, input, timeLimitMs, memoryLimitMB, runId }),
+  cancelTestCase: (runId) => ipcRenderer.invoke('run:cancelTestCase', runId),
   loadTests: () => ipcRenderer.invoke('tests:load'),
   saveTests: (data) => ipcRenderer.invoke('tests:save', data),
   pickInputFile: () => ipcRenderer.invoke('dialog:pickInputFile'),
   importSampleFolder: () => ipcRenderer.invoke('tests:importFolder'),
   fetchProblemFromUrl: (url) => ipcRenderer.invoke('problem:fetchFromUrl', url),
   createFile: (p) => ipcRenderer.invoke('fs:createFile', p),
+  ensureEmptyFile: (p) => ipcRenderer.invoke('fs:ensureEmptyFile', p),
   createDir: (p) => ipcRenderer.invoke('fs:createDir', p),
   deletePath: (p) => ipcRenderer.invoke('fs:delete', p),
   renamePath: (oldPath, newPath) => ipcRenderer.invoke('fs:rename', oldPath, newPath),

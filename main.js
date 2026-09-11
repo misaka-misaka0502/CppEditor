@@ -62,6 +62,8 @@ const AUTOSAVE_TEST_FILE = argValue('autosave-test-file');
 const DEBUG_TEST_PATH = argValue('debug-test');
 const DEBUG_TEST_FILE = argValue('debug-test-file');
 const DEBUG_TEST_SHOT = argValue('debug-test-shot');
+const CLOSE_TAB_TEST_PATH = argValue('close-tab-test');
+const STRESS_TEST_PATH = argValue('stress-test');
 const BACKGROUND_TEST_PATH = argValue('background-test');
 const BACKGROUND_TEST_SHOT = argValue('background-test-shot');
 
@@ -228,6 +230,7 @@ function buildLintArgs(tmpFile, file) {
 let runMode = 'panel'; // 'panel' = 集成终端面板, 'console' = 独立控制台窗口
 let activeProcess = null;
 let activeLintProc = null;
+const activeCaseProcesses = new Map();
 const debugSession = new GdbDebugger();
 let companionServer = null;
 let companionPort = null;
@@ -725,7 +728,46 @@ function ensureRunnerHelper() {
   return null;
 }
 
-function runTestCaseDirect({ exePath, cwd, input, timeLimitMs }) {
+function trackCaseProcess(runId, proc) {
+  if (runId) activeCaseProcesses.set(String(runId), proc);
+}
+
+function untrackCaseProcess(runId, proc) {
+  const key = runId ? String(runId) : '';
+  if (key && activeCaseProcesses.get(key) === proc) activeCaseProcesses.delete(key);
+}
+
+function killProcessTree(proc) {
+  if (!proc || !proc.pid) return;
+  try {
+    child_process.spawnSync('taskkill', ['/pid', String(proc.pid), '/T', '/F'], {
+      windowsHide: true,
+      timeout: 5000
+    });
+  } catch {
+    try {
+      proc.kill();
+    } catch {
+      /* 进程可能已经结束。 */
+    }
+  }
+}
+
+function cancelTestCase(runId) {
+  const key = String(runId || '');
+  const proc = activeCaseProcesses.get(key);
+  if (!proc) return { ok: false, error: 'not-running' };
+  activeCaseProcesses.delete(key);
+  killProcessTree(proc);
+  return { ok: true };
+}
+
+function cancelAllTestCases() {
+  for (const proc of activeCaseProcesses.values()) killProcessTree(proc);
+  activeCaseProcesses.clear();
+}
+
+function runTestCaseDirect({ exePath, cwd, input, timeLimitMs, runId }) {
   return new Promise((resolve) => {
     if (!exePath || !fs.existsSync(exePath)) {
       resolve({ error: 'exe-not-found', message: '找不到可执行文件：' + exePath });
@@ -744,6 +786,7 @@ function runTestCaseDirect({ exePath, cwd, input, timeLimitMs }) {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true
     });
+    trackCaseProcess(runId, proc);
     let out = '';
     let errOut = '';
     proc.stdout.on('data', (d) => { out += decodeOutput(d); });
@@ -752,25 +795,16 @@ function runTestCaseDirect({ exePath, cwd, input, timeLimitMs }) {
     const timer = setTimeout(() => {
       timedOut = true;
       finish({ output: out, stderr: errOut, exitCode: null, timedOut: true, elapsedMs: Date.now() - start });
-      try {
-        child_process.spawnSync('taskkill', ['/pid', String(proc.pid), '/T', '/F'], {
-          windowsHide: true,
-          timeout: 5000
-        });
-      } catch {
-        try {
-          proc.kill();
-        } catch {
-          /* 忽略 */
-        }
-      }
+      killProcessTree(proc);
     }, Math.max(1, timeLimitMs || 1000));
     proc.on('error', (e) => {
       clearTimeout(timer);
+      untrackCaseProcess(runId, proc);
       finish({ error: e.message, elapsedMs: Date.now() - start });
     });
     proc.on('close', (code) => {
       clearTimeout(timer);
+      untrackCaseProcess(runId, proc);
       finish({ output: out, stderr: errOut, exitCode: code, timedOut, elapsedMs: Date.now() - start });
     });
     try {
@@ -782,7 +816,7 @@ function runTestCaseDirect({ exePath, cwd, input, timeLimitMs }) {
   });
 }
 
-function runTestCase({ exePath, cwd, input, timeLimitMs }) {
+function runTestCase({ exePath, cwd, input, timeLimitMs, memoryLimitMB, runId }) {
   return new Promise((resolve) => {
     if (!exePath || !fs.existsSync(exePath)) {
       resolve({ error: 'exe-not-found', message: '找不到可执行文件：' + exePath });
@@ -790,7 +824,14 @@ function runTestCase({ exePath, cwd, input, timeLimitMs }) {
     }
     const helper = ensureRunnerHelper();
     if (!helper) {
-      resolve(runTestCaseDirect({ exePath, cwd, input, timeLimitMs }));
+      if (Number(memoryLimitMB) > 0) {
+        resolve({
+          error: 'memory-monitor-unavailable',
+          message: '内存监控运行器不可用，无法安全执行带内存限制的程序。'
+        });
+        return;
+      }
+      resolve(runTestCaseDirect({ exePath, cwd, input, timeLimitMs, runId }));
       return;
     }
     const stamp = Date.now() + '-' + Math.floor(Math.random() * 1e6);
@@ -813,11 +854,20 @@ function runTestCase({ exePath, cwd, input, timeLimitMs }) {
       }
     };
     const start = Date.now();
+    const memoryLimitBytes = Math.max(0, Number(memoryLimitMB) || 0) * 1024 * 1024;
     const proc = child_process.spawn(
       helper,
-      [String(Math.max(1, timeLimitMs || 1000)), tmpIn, tmpOut, tmpErr, exePath],
+      [
+        String(Math.max(1, timeLimitMs || 1000)),
+        String(Math.round(memoryLimitBytes)),
+        tmpIn,
+        tmpOut,
+        tmpErr,
+        exePath
+      ],
       { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
     );
+    trackCaseProcess(runId, proc);
     let proto = '';
     proc.stdout.on('data', (d) => { proto += d.toString(); });
     const timer = setTimeout(() => {
@@ -829,12 +879,15 @@ function runTestCase({ exePath, cwd, input, timeLimitMs }) {
     }, (timeLimitMs || 1000) + 15000);
     proc.on('error', (e) => {
       clearTimeout(timer);
+      untrackCaseProcess(runId, proc);
       cleanup();
-      resolve(runTestCaseDirect({ exePath, cwd, input, timeLimitMs }));
+      resolve(runTestCaseDirect({ exePath, cwd, input, timeLimitMs, runId }));
     });
     proc.on('close', (code) => {
       clearTimeout(timer);
+      untrackCaseProcess(runId, proc);
       const timedOut = /TIMEOUT/.test(proto);
+      const memoryExceeded = /MEMORY_LIMIT/.test(proto);
       const memMatch = /PEAK_MEMORY (\d+)/.exec(proto);
       const peakMemoryKB = memMatch ? Math.round(parseInt(memMatch[1], 10) / 1024) : null;
       let output = '';
@@ -853,12 +906,17 @@ function runTestCase({ exePath, cwd, input, timeLimitMs }) {
       if (timedOut) {
         resolve({
           output, stderr: errOut, exitCode: null, timedOut: true,
-          elapsedMs: Date.now() - start, peakMemoryKB
+          memoryExceeded: false, elapsedMs: Date.now() - start, peakMemoryKB
+        });
+      } else if (memoryExceeded) {
+        resolve({
+          output, stderr: errOut, exitCode: null, timedOut: false,
+          memoryExceeded: true, elapsedMs: Date.now() - start, peakMemoryKB
         });
       } else {
         resolve({
           output, stderr: errOut, exitCode: code, timedOut: false,
-          elapsedMs: Date.now() - start, peakMemoryKB
+          memoryExceeded: false, elapsedMs: Date.now() - start, peakMemoryKB
         });
       }
     });
@@ -1734,6 +1792,8 @@ function registerIpc() {
 
   ipcMain.handle('run:testCase', (_e, opts) => runTestCase(opts));
 
+  ipcMain.handle('run:cancelTestCase', (_e, runId) => cancelTestCase(runId));
+
   ipcMain.handle('tests:load', () => readTestsFile());
 
   ipcMain.handle('tests:save', (_e, data) => {
@@ -1763,6 +1823,16 @@ function registerIpc() {
     try {
       fs.writeFileSync(p, '', 'utf8');
       return { ok: true, path: p };
+    } catch (e) {
+      return { error: e.message };
+    }
+  });
+
+  ipcMain.handle('fs:ensureEmptyFile', (_e, p) => {
+    try {
+      const exists = fs.existsSync(p);
+      if (!exists) fs.writeFileSync(p, '', { encoding: 'utf8', flag: 'wx' });
+      return { ok: true, path: p, created: !exists };
     } catch (e) {
       return { error: e.message };
     }
@@ -2108,6 +2178,7 @@ function createWindow(server) {
         console.log('close-save-error: ' + String(err));
       }
       await debugSession.stop();
+      cancelAllTestCases();
       win.close();
     })();
   });
@@ -2126,6 +2197,7 @@ function createWindow(server) {
   });
   win.on('closed', () => {
     debugSession.stop();
+    cancelAllTestCases();
     if (mainWindow === win) mainWindow = null;
   });
 
@@ -2399,6 +2471,185 @@ if (!gotLock) {
         } finally {
           try { fs.rmSync(assetDir, { recursive: true, force: true }); } catch { /* 忽略 */ }
         }
+      });
+      return;
+    }
+    if (CLOSE_TAB_TEST_PATH) {
+      registerIpc();
+      const server = await createStaticServer();
+      const win = createWindow(server);
+      win.webContents.once('did-finish-load', async () => {
+        const ready = await waitForAppReady(win);
+        if (!ready) {
+          fs.writeFileSync(CLOSE_TAB_TEST_PATH, JSON.stringify({ error: 'not-ready' }, null, 2), 'utf8');
+          app.exit(2);
+          return;
+        }
+        const tempDir = fs.mkdtempSync(path.join(app.getPath('temp'), 'cppeditor-close-tab-test-'));
+        const firstFile = path.join(tempDir, 'first.cpp');
+        const secondFile = path.join(tempDir, 'second.cpp');
+        const runningFile = path.join(tempDir, 'running.cpp');
+        const debugFile = path.join(tempDir, 'debug-close.cpp');
+        fs.writeFileSync(firstFile, 'int main(){return 0;}\n', 'utf8');
+        fs.writeFileSync(secondFile, 'int main(){return 1;}\n', 'utf8');
+        fs.writeFileSync(runningFile, 'int main(){for(;;){} return 0;}\n', 'utf8');
+        fs.writeFileSync(
+          debugFile,
+          '#include <iostream>\nint main() {\n    int value = 1;\n    value += 2;\n    std::cout << value << "\\n";\n    return 0;\n}\n',
+          'utf8'
+        );
+        try {
+          const script =
+            '(async () => {' +
+            'const out = {};' +
+            `await window.__openPath(${JSON.stringify(firstFile)});` +
+            "window.__setTestCases([{name:'first-case',input:'',expected:''}]);" +
+            `await window.__openPath(${JSON.stringify(secondFile)});` +
+            "window.__setTestCases([{name:'second-case',input:'',expected:''}]);" +
+            "window.__showView('tests');" +
+            'out.beforeClose = window.__panelState();' +
+            'await window.__closeActiveTab();' +
+            'out.afterFirstClose = window.__panelState();' +
+            "out.firstCasesRestored = window.__testCaseNames();" +
+            "window.__showView('debug');" +
+            'await window.__closeActiveTab();' +
+            'out.afterLastClose = window.__panelState();' +
+            "out.explorerActive = document.getElementById('view-explorer').classList.contains('active');" +
+            "out.testsActive = document.getElementById('view-tests').classList.contains('active');" +
+            "out.debugActive = document.getElementById('view-debug').classList.contains('active');" +
+            `await window.__openPath(${JSON.stringify(runningFile)});` +
+            "window.__setTestCases([{name:'running-case',input:'',expected:''}]);" +
+            'window.__testsTimeLimit(400);' +
+            "window.__showView('tests');" +
+            'const runningPromise = window.__runTests();' +
+            'await new Promise(r => setTimeout(r, 80));' +
+            'await window.__closeActiveTab();' +
+            'out.afterRunningClose = window.__panelState();' +
+            'await runningPromise;' +
+            'await new Promise(r => setTimeout(r, 500));' +
+            'out.afterRunningSettled = window.__panelState();' +
+            'const debugAvailable = await window.editorAPI.debugAvailable();' +
+            'out.debugAvailable = !!(debugAvailable && debugAvailable.ok);' +
+            'if (out.debugAvailable) {' +
+            `await window.__openPath(${JSON.stringify(debugFile)});` +
+            'window.__debugToggle(3);' +
+            'await window.__debugStart();' +
+            'const debugStartedAt = Date.now();' +
+            'while (Date.now() - debugStartedAt < 15000 && window.__debugState().status !== "paused") {' +
+            'await new Promise(r => setTimeout(r, 80));' +
+            '}' +
+            'out.beforeDebugClose = window.__panelState();' +
+            'await window.__closeActiveTab();' +
+            'await new Promise(r => setTimeout(r, 300));' +
+            'out.afterDebugClose = window.__panelState();' +
+            '}' +
+            'return out;' +
+            '})()';
+          const result = await win.webContents.executeJavaScript(script);
+          fs.writeFileSync(CLOSE_TAB_TEST_PATH, JSON.stringify(result, null, 2), 'utf8');
+          console.log('CLOSE_TAB_TEST_DONE');
+        } catch (error) {
+          fs.writeFileSync(CLOSE_TAB_TEST_PATH, JSON.stringify({ error: String(error) }, null, 2), 'utf8');
+          app.exit(2);
+          return;
+        } finally {
+          for (const file of [
+            firstFile,
+            secondFile,
+            runningFile,
+            debugFile,
+            path.join(tempDir, 'running.exe'),
+            path.join(tempDir, 'debug-close.debug.exe')
+          ]) {
+            try {
+              fs.unlinkSync(file);
+            } catch {
+              /* 测试清理失败不影响结果。 */
+            }
+          }
+          try {
+            fs.rmdirSync(tempDir);
+          } catch {
+            /* 目录非空时保留，避免递归删除误伤。 */
+          }
+        }
+        app.exit(0);
+      });
+      return;
+    }
+    if (STRESS_TEST_PATH) {
+      registerIpc();
+      const server = await createStaticServer();
+      const win = createWindow(server);
+      win.webContents.once('did-finish-load', async () => {
+        const ready = await waitForAppReady(win, 20000);
+        if (!ready) {
+          fs.writeFileSync(STRESS_TEST_PATH, JSON.stringify({ error: 'not-ready' }, null, 2), 'utf8');
+          app.exit(2);
+          return;
+        }
+        const tempDir = fs.mkdtempSync(path.join(app.getPath('temp'), 'cppeditor-stress-test-'));
+        const sourceFile = path.join(tempDir, 'main.cpp');
+        fs.writeFileSync(sourceFile, '#include <iostream>\nint main(){long long x;if(std::cin>>x)std::cout<<x<<"\\n";}\n', 'utf8');
+        try {
+          const script =
+            '(async () => {' +
+            'const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));' +
+            'const out={};' +
+            `const source=${JSON.stringify(sourceFile)};` +
+            `const gen=${JSON.stringify(path.join(tempDir, 'main.gen.cpp'))};` +
+            `const brute=${JSON.stringify(path.join(tempDir, 'main.brute.cpp'))};` +
+            'await window.__openPath(source);' +
+            "window.__showView('stress');" +
+            'out.initial=window.__stressState();' +
+            "await window.__stressCreate('generator');" +
+            "await window.__stressCreate('answer');" +
+            'out.afterCreate=window.__stressState();' +
+            `await window.editorAPI.saveFile(gen, ${JSON.stringify('#include <iostream>\nint main(){std::cout<<41<<"\\n";}\n')});` +
+            `await window.editorAPI.saveFile(brute, ${JSON.stringify('#include <iostream>\nint main(){long long x;if(std::cin>>x)std::cout<<x<<"\\n";}\n')});` +
+            'window.__stressSet({rounds:3,timeLimitMs:1000,memoryLimitMB:128});' +
+            'await window.__stressRun();out.ac=window.__stressState();' +
+            `await window.editorAPI.saveFile(source, ${JSON.stringify('#include <iostream>\nint main(){long long x;if(std::cin>>x)std::cout<<x+1<<"\\n";}\n')});` +
+            'window.__stressSet({rounds:1,timeLimitMs:1000,memoryLimitMB:128});' +
+            'await window.__stressRun();out.wa=window.__stressState();' +
+            'out.waDom={badge:document.querySelector(".stress-badge.WA")?.textContent||"",blocks:document.querySelectorAll("#stress-result .stress-block").length,counter:document.getElementById("stress-counter").textContent};' +
+            `await window.editorAPI.saveFile(source, ${JSON.stringify('int main(){for(;;){} }\n')});` +
+            'window.__stressSet({rounds:1,timeLimitMs:500,memoryLimitMB:128});' +
+            'await window.__stressRun();out.tle=window.__stressState();' +
+            `await window.editorAPI.saveFile(source, ${JSON.stringify('#include <cstdlib>\nint main(){std::abort();}\n')});` +
+            'window.__stressSet({rounds:1,timeLimitMs:1000,memoryLimitMB:128});' +
+            'await window.__stressRun();out.re=window.__stressState();' +
+            `await window.editorAPI.saveFile(source, ${JSON.stringify('int main(){ this is not valid C++; }\n')});` +
+            'window.__stressSet({rounds:1,timeLimitMs:1000,memoryLimitMB:128});' +
+            'await window.__stressRun();out.ce=window.__stressState();' +
+            `await window.editorAPI.saveFile(source, ${JSON.stringify('#include <iostream>\n#include <vector>\nint main(){std::vector<char> x(128*1024*1024);for(size_t i=0;i<x.size();i+=4096)x[i]=1;long long v;if(std::cin>>v)std::cout<<v<<"\\n";}\n')});` +
+            'window.__stressSet({rounds:1,timeLimitMs:3000,memoryLimitMB:16});' +
+            'await window.__stressRun();out.mle=window.__stressState();' +
+            `await window.editorAPI.saveFile(gen, ${JSON.stringify('int main(){for(;;){} }\n')});` +
+            'window.__stressSet({rounds:5,timeLimitMs:5000,memoryLimitMB:128});' +
+            'const stopPromise=window.__stressRun();' +
+            'const stopAt=Date.now();while(Date.now()-stopAt<15000&&!window.__stressState().running)await sleep(40);' +
+            'window.__stressStop();await stopPromise;await sleep(150);out.stopped=window.__stressState();' +
+            'await window.__closeTab(source);await sleep(100);out.afterSourceClose=window.__stressState();' +
+            'out.viewAfterSourceClose=window.__sidebarView();' +
+            'window.__activateTab(gen);await sleep(100);out.afterHelperSwitch=window.__stressState();' +
+            'return out;' +
+            '})()';
+          const result = await win.webContents.executeJavaScript(script);
+          fs.writeFileSync(STRESS_TEST_PATH, JSON.stringify(result, null, 2), 'utf8');
+          console.log('STRESS_TEST_DONE');
+        } catch (error) {
+          fs.writeFileSync(STRESS_TEST_PATH, JSON.stringify({ error: String(error) }, null, 2), 'utf8');
+          app.exit(2);
+          return;
+        } finally {
+          try {
+            fs.rmSync(tempDir, { recursive: true, force: true });
+          } catch {
+            /* 临时测试目录清理失败不影响结果文件。 */
+          }
+        }
+        app.exit(0);
       });
       return;
     }

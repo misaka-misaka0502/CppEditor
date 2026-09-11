@@ -44,6 +44,8 @@ const state = {
     timeLimitMs: 1000,
     running: false,
     abort: false,
+    runToken: 0,
+    runKey: null,
     manualInput: '',
     fileInfo: null,
     lastResult: null,
@@ -52,8 +54,29 @@ const state = {
   },
   testsByFile: new Map(),
   lastCompiled: new Map(),
+  stress: {
+    sourceKey: null,
+    generatorPath: null,
+    answerPath: null,
+    generatorExists: false,
+    answerExists: false,
+    rounds: 100,
+    timeLimitMs: 1000,
+    memoryLimitMB: 512,
+    running: false,
+    runToken: 0,
+    activeRunIds: new Set(),
+    currentRound: 0,
+    status: 'idle',
+    statusText: '',
+    result: null,
+    fileCheckToken: 0
+  },
+  stressByFile: new Map(),
   debug: {
     status: 'idle',
+    targetFile: null,
+    launchToken: 0,
     breakpoints: new Map(),
     decorationIds: new Map(),
     breakpointDecorationCount: new Map(),
@@ -298,6 +321,11 @@ function pathDir(p) {
   return String(p).replace(/[\\/][^\\/]*$/, '') || '.';
 }
 
+function sameFilePath(left, right) {
+  return !!left && !!right &&
+    String(left).replace(/\\/g, '/').toLowerCase() === String(right).replace(/\\/g, '/').toLowerCase();
+}
+
 function activeTab() {
   return state.tabs.find((t) => t.key === state.activeKey);
 }
@@ -451,6 +479,10 @@ function activateTab(key) {
     return;
   }
   const prev = activeTab();
+  if (prev && prev.key !== key) cancelTestsForTab(prev.key);
+  const prevStressKey = stressSourceKeyForTab(prev);
+  const nextStressKey = stressSourceKeyForTab(tab);
+  if (prevStressKey && prevStressKey !== nextStressKey) cancelStressRun(prevStressKey, false);
   if (prev) state.viewStates.set(prev.key, state.editor.saveViewState());
   state.activeKey = key;
   state.switching = true;
@@ -464,8 +496,58 @@ function activateTab(key) {
   updateStatusFile(tab);
   updateWindowTitle();
   loadCasesForActiveTab();
+  loadStressForActiveTab();
   refreshDebugDecorations();
   updateDebugExceptionWidget();
+}
+
+function cancelTestsForTab(key) {
+  if (!key || state.tests.runKey !== key) return;
+  state.tests.abort = true;
+  state.tests.runToken += 1;
+  state.tests.runKey = null;
+  state.tests.running = false;
+  state.tests.statusText = '';
+}
+
+async function detachClosedTabPanels(tab, wasActive) {
+  cancelTestsForTab(tab.key);
+  const closedStressKey = stressSourceKeyForTab(tab);
+  if (tab.path && sameFilePath(tab.path, closedStressKey)) {
+    cancelStressRun(closedStressKey, false);
+    state.stressByFile.delete(closedStressKey);
+    if (sameFilePath(state.stress.sourceKey, closedStressKey)) clearStressState();
+    if (state.sidebarView === 'stress') showSidebarView('explorer');
+  }
+  state.lint.lastChecked.delete(tab.model.id);
+  if (wasActive) {
+    clearTimeout(state.lint.timer);
+    state.lint.timer = null;
+    state.lint.seq += 1;
+  }
+
+  const debugFrameFile = state.debug.currentFrame && state.debug.currentFrame.file;
+  const ownsDebugSession = !!tab.path && (
+    sameDebugPath(tab.path, state.debug.targetFile) ||
+    sameDebugPath(tab.path, debugFrameFile)
+  );
+  if (ownsDebugSession && state.debug.status !== 'idle') {
+    state.debug.launchToken += 1;
+    try {
+      await window.editorAPI.debugStop();
+    } catch (error) {
+      toast('关闭文件时停止调试失败：' + error.message, 'error');
+    }
+    state.debug.targetFile = null;
+    setDebugStatus('idle', '已停止');
+    clearDebugPauseData();
+  }
+
+  // 测试与调试视图都依赖活动源文件。关闭当前文件后返回资源管理器，
+  // 防止旧题目的面板和已经失效的操作按钮继续留在左侧。
+  if (wasActive && (state.sidebarView === 'tests' || state.sidebarView === 'stress' || state.sidebarView === 'debug')) {
+    showSidebarView('explorer');
+  }
 }
 
 function closeTab(key) {
@@ -491,6 +573,7 @@ function closeTab(key) {
     }
     const wasActive = state.activeKey === key;
     const nextTab = state.tabs[idx + 1] || state.tabs[idx - 1];
+    await detachClosedTabPanels(tab, wasActive);
     state.tabs.splice(idx, 1);
     state.models.delete(key);
     state.viewStates.delete(key);
@@ -503,6 +586,10 @@ function closeTab(key) {
       renderTabs();
       updateStatusFile(null);
       updateWindowTitle();
+      loadCasesForActiveTab();
+      loadStressForActiveTab();
+      refreshDebugDecorations();
+      updateDebugExceptionWidget();
     } else if (wasActive) {
       activateTab(nextTab.key);
     } else {
@@ -978,6 +1065,13 @@ function rekeyTab(tab, newPath) {
       }
     }
   }
+  const oldStressKey = stressSourceKeyFromPath(oldKey);
+  const newStressKey = stressSourceKeyFromPath(newPath);
+  if (sameFilePath(oldKey, oldStressKey) && state.stressByFile.has(oldStressKey)) {
+    const stressEntry = state.stressByFile.get(oldStressKey);
+    state.stressByFile.delete(oldStressKey);
+    state.stressByFile.set(newStressKey, stressEntry);
+  }
   subscribeModel(tab);
   renderTabs();
   updateWindowTitle();
@@ -1024,8 +1118,11 @@ async function deleteNode(node) {
   const prefix = node.path + sep;
   for (const t of [...state.tabs]) {
     if (t.path === node.path || (node.isDir && t.path && t.path.startsWith(prefix))) {
+      await detachClosedTabPanels(t, state.activeKey === t.key);
       state.models.delete(t.key);
       state.viewStates.delete(t.key);
+      state.debug.decorationIds.delete(t.key);
+      state.debug.breakpointDecorationCount.delete(t.key);
       t.model.dispose();
       const idx = state.tabs.indexOf(t);
       if (idx >= 0) state.tabs.splice(idx, 1);
@@ -1040,6 +1137,10 @@ async function deleteNode(node) {
       renderTabs();
       updateStatusFile(null);
       updateWindowTitle();
+      loadCasesForActiveTab();
+      loadStressForActiveTab();
+      refreshDebugDecorations();
+      updateDebugExceptionWidget();
     }
   } else {
     renderTabs();
@@ -1060,7 +1161,8 @@ function showSidebarView(name) {
   state.sidebarVisible = true;
   document.body.classList.remove('sidebar-hidden');
   document.body.classList.toggle('debug-view', name === 'debug');
-  ['explorer', 'tests', 'debug'].forEach((v) => {
+  document.body.classList.toggle('stress-view', name === 'stress');
+  ['explorer', 'tests', 'stress', 'debug'].forEach((v) => {
     const btn = $('ab-' + v);
     if (btn) btn.classList.toggle('active', v === name);
     const view = $('view-' + v);
@@ -1450,6 +1552,8 @@ async function startDebugging() {
     const saved = await saveTab(tab);
     if (!saved) return;
   }
+  const launchToken = ++state.debug.launchToken;
+  state.debug.targetFile = tab.path;
   showSidebarView('debug');
   clearDebugPauseData();
   setDebugStatus('starting', '正在编译调试版本…');
@@ -1459,9 +1563,21 @@ async function startDebugging() {
   appendOutput('正在以调试模式编译 ' + tab.name + ' …', 'cmd-line');
   try {
     const result = await window.editorAPI.debugStart({ file: tab.path, breakpoints: allDebugBreakpoints() });
+    const tabStillOpen = state.tabs.some((entry) => entry.key === tab.key);
+    if (launchToken !== state.debug.launchToken || !tabStillOpen) {
+      if (result && result.ok) {
+        try {
+          await window.editorAPI.debugStop();
+        } catch {
+          /* 文件关闭后只需确保调试会话不再继续。 */
+        }
+      }
+      return;
+    }
     const command = (result.command || []).map((part) => part.includes(' ') ? '"' + part + '"' : part).join(' ');
     if (command) appendOutput('$ ' + command, 'cmd-line');
     if (!result.ok) {
+      state.debug.targetFile = null;
       setDebugStatus('idle', '启动失败');
       setOpStatus('调试启动失败', 'error');
       if (result.error === 'debugger-not-found') {
@@ -1475,6 +1591,8 @@ async function startDebugging() {
     setOpStatus('调试编译成功 ✓', 'ok');
     appendOutput(result.output || '（无警告）', 'ok-line');
   } catch (error) {
+    if (launchToken !== state.debug.launchToken) return;
+    state.debug.targetFile = null;
     setDebugStatus('idle', '启动失败');
     setOpStatus('调试启动失败', 'error');
     appendOutput(error.message, 'err-line');
@@ -1492,8 +1610,10 @@ async function runDebugAction(action) {
 }
 
 async function stopDebugging() {
+  state.debug.launchToken += 1;
   try {
     await window.editorAPI.debugStop();
+    state.debug.targetFile = null;
   } catch (error) {
     toast('停止调试失败：' + error.message, 'error');
   }
@@ -1527,6 +1647,7 @@ async function handleDebugEvent(event) {
   }
   if (event.type === 'terminated') {
     const exception = event.exception || null;
+    state.debug.targetFile = null;
     setDebugStatus('idle', event.stoppedByUser ? '已停止' : '调试结束');
     clearDebugPauseData();
     if (exception) {
@@ -1687,7 +1808,7 @@ async function refreshRunMode() {
 
 // ---------- 实时语法检查 ----------
 function scheduleLint(model) {
-  if (!model) return;
+  if (!model || model.isDisposed()) return;
   if (model.getValueLength() > MAX_LINT_SIZE) return;
   if (state.lint.lastChecked.get(model.id) === model.getVersionId()) return;
   clearTimeout(state.lint.timer);
@@ -1695,13 +1816,13 @@ function scheduleLint(model) {
 }
 
 async function runLint(model) {
-  if (!model) return;
+  if (!model || model.isDisposed()) return;
   const seq = ++state.lint.seq;
   const file = model.uri ? model.uri.fsPath : null;
   const content = model.getValue();
   setProblemsState('正在检查语法…', 'checking');
   const res = await window.editorAPI.checkSyntax(file, content);
-  if (seq !== state.lint.seq) return; // 丢弃过期结果
+  if (seq !== state.lint.seq || model.isDisposed()) return; // 丢弃过期结果
   state.lint.lastChecked.set(model.id, model.getVersionId());
   applyLintMarkers(model, res);
   renderProblems(model, res);
@@ -1874,7 +1995,32 @@ function loadCasesForActiveTab() {
     waNote: null
   }));
   state.tests.lastResult = null;
+  state.tests.fileInfo = null;
+  state.tests.manualInput = '';
+  state.tests.statusText = '';
   renderTests();
+}
+
+function beginTestRun(tab) {
+  const token = ++state.tests.runToken;
+  state.tests.runKey = tab.key;
+  state.tests.running = true;
+  state.tests.abort = false;
+  return token;
+}
+
+function isCurrentTestRun(token, key) {
+  return token === state.tests.runToken &&
+    state.tests.runKey === key &&
+    state.tabs.some((tab) => tab.key === key);
+}
+
+function finishTestRun(token, key) {
+  if (!isCurrentTestRun(token, key)) return false;
+  state.tests.running = false;
+  state.tests.runKey = null;
+  state.tests.statusText = '';
+  return true;
 }
 
 function addTestCase({ name, input, expected }) {
@@ -1993,19 +2139,22 @@ function applyCaseResult(tc, res) {
 
 async function ensureTestExe(tab) {
   if (!(await ensureCompiler())) return null;
+  if (!state.tabs.includes(tab) || tab.model.isDisposed()) return null;
   if (tab.dirty) {
     const saved = await saveTab(tab);
     if (!saved) return null;
   }
   const key = tab.path || tab.key;
+  const modelVersion = tab.model.getVersionId();
   const cached = state.lastCompiled.get(key);
-  if (cached && cached.version === tab.model.getVersionId()) return cached;
+  if (cached && cached.version === modelVersion) return cached;
   setOutputVisible(true);
   switchPanelTab('build');
   clearOutput();
   appendOutput('正在编译 ' + tab.name + ' …', 'cmd-line');
   setOpStatus('编译中…', 'running');
   const res = await window.editorAPI.compile(tab.path);
+  if (!state.tabs.includes(tab) || tab.model.isDisposed()) return null;
   if (res.error === 'compiler-not-found') {
     setOpStatus('编译失败：未找到编译器', 'error');
     appendOutput('请通过“运行 → 选择 C++ 编译器…”手动指定 g++.exe。', 'err-line');
@@ -2029,7 +2178,8 @@ async function ensureTestExe(tab) {
     '',
     Math.min(state.tests.timeLimitMs || 1000, 1000)
   );
-  const entry = { version: tab.model.getVersionId(), exe: res.exePath };
+  if (!state.tabs.includes(tab) || tab.model.isDisposed()) return null;
+  const entry = { version: modelVersion, exe: res.exePath };
   state.lastCompiled.set(key, entry);
   return entry;
 }
@@ -2042,11 +2192,16 @@ async function runAllTests() {
     showSidebarView('tests');
     return;
   }
+  const runToken = beginTestRun(tab);
+  renderTests();
   const exe = await ensureTestExe(tab);
-  if (!exe) return;
+  if (!isCurrentTestRun(runToken, tab.key)) return;
+  if (!exe) {
+    finishTestRun(runToken, tab.key);
+    renderTests();
+    return;
+  }
   showSidebarView('tests');
-  state.tests.running = true;
-  state.tests.abort = false;
   state.tests.statusText = '';
   renderTests();
   const cwd = pathDir(tab.path || '.');
@@ -2066,12 +2221,12 @@ async function runAllTests() {
     state.tests.statusText = '正在运行 ' + (i + 1) + '/' + total + ' …';
     renderTests();
     const res = await window.editorAPI.runTestCase(exe.exe, cwd, tc.input, state.tests.timeLimitMs);
+    if (!isCurrentTestRun(runToken, tab.key)) return;
     applyCaseResult(tc, res);
     if (tc.status === 'AC') pass++;
     renderTests();
   }
-  state.tests.running = false;
-  state.tests.statusText = '';
+  if (!finishTestRun(runToken, tab.key)) return;
   renderTests();
   toast('测试完成：' + pass + '/' + total + ' 通过', pass === total ? 'ok' : 'error');
 }
@@ -2081,11 +2236,16 @@ async function runSingleCase(i) {
   if (!tab || state.tests.running) return;
   const tc = state.tests.cases[i];
   if (!tc) return;
+  const runToken = beginTestRun(tab);
+  renderTests();
   const exe = await ensureTestExe(tab);
-  if (!exe) return;
+  if (!isCurrentTestRun(runToken, tab.key)) return;
+  if (!exe) {
+    finishTestRun(runToken, tab.key);
+    renderTests();
+    return;
+  }
   showSidebarView('tests');
-  state.tests.running = true;
-  state.tests.abort = false;
   tc.status = 'running';
   tc.elapsedMs = null;
   tc.output = null;
@@ -2096,8 +2256,9 @@ async function runSingleCase(i) {
   tc.waNote = null;
   renderTests();
   const res = await window.editorAPI.runTestCase(exe.exe, pathDir(tab.path || '.'), tc.input, state.tests.timeLimitMs);
+  if (!isCurrentTestRun(runToken, tab.key)) return;
   applyCaseResult(tc, res);
-  state.tests.running = false;
+  if (!finishTestRun(runToken, tab.key)) return;
   renderTests();
 }
 
@@ -2114,13 +2275,19 @@ async function runSingleInput() {
     }
     input = state.tests.fileInfo.content;
   }
-  const exe = await ensureTestExe(tab);
-  if (!exe) return;
-  showSidebarView('tests');
-  state.tests.running = true;
+  const runToken = beginTestRun(tab);
   renderTests();
+  const exe = await ensureTestExe(tab);
+  if (!isCurrentTestRun(runToken, tab.key)) return;
+  if (!exe) {
+    finishTestRun(runToken, tab.key);
+    renderTests();
+    return;
+  }
+  showSidebarView('tests');
   const res = await window.editorAPI.runTestCase(exe.exe, pathDir(tab.path || '.'), input, state.tests.timeLimitMs);
-  state.tests.running = false;
+  if (!isCurrentTestRun(runToken, tab.key)) return;
+  if (!finishTestRun(runToken, tab.key)) return;
   state.tests.lastResult = res;
   renderTests();
 }
@@ -2288,10 +2455,18 @@ function renderSingleResult() {
 
 function renderTests() {
   const mode = state.tests.mode;
+  const hasTab = !!activeTab();
   $('tests-mode').value = mode;
   $('tests-timelimit').value = String(state.tests.timeLimitMs);
-  $('btn-tests-run').disabled = state.tests.running;
+  $('btn-tests-run').disabled = !hasTab || state.tests.running;
   $('btn-tests-stop').disabled = !state.tests.running;
+  $('btn-tests-add').disabled = !hasTab || state.tests.running;
+  $('btn-tests-import').disabled = !hasTab || state.tests.running;
+  $('btn-tests-url-import').disabled = !hasTab || state.tests.running;
+  $('btn-tests-run-single').disabled = !hasTab || state.tests.running;
+  $('btn-tests-pick-file').disabled = !hasTab || state.tests.running;
+  $('tests-mode').disabled = !hasTab || state.tests.running;
+  $('tests-timelimit').disabled = !hasTab || state.tests.running;
 
   $('tests-list').style.display = mode === 'cases' ? 'block' : 'none';
   $('tests-single').style.display = mode === 'cases' ? 'none' : 'flex';
@@ -2305,7 +2480,9 @@ function renderTests() {
   if (state.tests.cases.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'tests-empty';
-    empty.textContent = '还没有测试用例。点击“＋ 添加用例”手动创建，或“导入样例文件夹”自动导入 .in/.out 样例对。';
+    empty.textContent = hasTab
+      ? '还没有测试用例。点击“＋ 添加用例”手动创建，或“导入样例文件夹”自动导入 .in/.out 样例对。'
+      : '请先打开一个 C++ 源文件。';
     list.appendChild(empty);
   }
   state.tests.cases.forEach((tc, i) => list.appendChild(renderTestCaseRow(tc, i)));
@@ -2327,6 +2504,510 @@ function renderTestsProblem() {
   if (p.timeLimitMs) parts.push('时限 ' + p.timeLimitMs / 1000 + 's');
   if (p.memoryLimit) parts.push('内存 ' + p.memoryLimit + 'MB');
   $('tests-problem-meta').textContent = parts.join(' · ');
+}
+
+// ---------- 对拍 ----------
+function stressSourceKeyFromPath(filePath) {
+  if (!filePath) return null;
+  for (const [sourceKey, entry] of state.stressByFile) {
+    if (sameFilePath(filePath, entry.generatorPath) || sameFilePath(filePath, entry.answerPath)) {
+      return sourceKey;
+    }
+  }
+  const helperMatch = /^(.*)\.(?:gen|brute)\.cpp$/i.exec(String(filePath));
+  return helperMatch ? helperMatch[1] + '.cpp' : String(filePath);
+}
+
+function stressSourceKeyForTab(tab) {
+  return tab && tab.path ? stressSourceKeyFromPath(tab.path) : null;
+}
+
+function stressHelperPaths(sourceKey) {
+  const source = String(sourceKey || '');
+  const stem = source.replace(/\.(?:cpp|cc|cxx|c)$/i, '');
+  return {
+    generatorPath: stem + '.gen.cpp',
+    answerPath: stem + '.brute.cpp'
+  };
+}
+
+function stressDefaults(sourceKey) {
+  const paths = sourceKey ? stressHelperPaths(sourceKey) : { generatorPath: null, answerPath: null };
+  return {
+    sourceKey: sourceKey || null,
+    generatorPath: paths.generatorPath,
+    answerPath: paths.answerPath,
+    generatorExists: false,
+    answerExists: false,
+    rounds: 100,
+    timeLimitMs: 1000,
+    memoryLimitMB: 512,
+    running: false,
+    runToken: 0,
+    activeRunIds: new Set(),
+    currentRound: 0,
+    status: 'idle',
+    statusText: sourceKey ? '准备就绪' : '请先打开一个已保存的 C++ 源文件',
+    result: null,
+    fileCheckToken: 0
+  };
+}
+
+function stressSnapshot() {
+  return {
+    sourceKey: state.stress.sourceKey,
+    generatorPath: state.stress.generatorPath,
+    answerPath: state.stress.answerPath,
+    generatorExists: state.stress.generatorExists,
+    answerExists: state.stress.answerExists,
+    rounds: state.stress.rounds,
+    timeLimitMs: state.stress.timeLimitMs,
+    memoryLimitMB: state.stress.memoryLimitMB,
+    currentRound: state.stress.currentRound,
+    status: state.stress.status,
+    statusText: state.stress.statusText,
+    result: state.stress.result
+  };
+}
+
+function syncStressToStore() {
+  if (!state.stress.sourceKey) return;
+  state.stressByFile.set(state.stress.sourceKey, stressSnapshot());
+}
+
+function clearStressState() {
+  const token = (state.stress.runToken || 0) + 1;
+  const fileCheckToken = (state.stress.fileCheckToken || 0) + 1;
+  state.stress = stressDefaults(null);
+  state.stress.runToken = token;
+  state.stress.fileCheckToken = fileCheckToken;
+  renderStress();
+}
+
+async function loadStressForActiveTab() {
+  const sourceKey = stressSourceKeyForTab(activeTab());
+  const sourceStillOpen = sourceKey &&
+    state.tabs.some((tab) => tab.path && sameFilePath(tab.path, sourceKey));
+  if (!sourceKey || !sourceStillOpen) {
+    clearStressState();
+    return;
+  }
+  if (sameFilePath(state.stress.sourceKey, sourceKey)) {
+    renderStress();
+  } else {
+    const saved = state.stressByFile.get(sourceKey);
+    const next = { ...stressDefaults(sourceKey), ...(saved || {}) };
+    next.sourceKey = sourceKey;
+    next.activeRunIds = new Set();
+    next.running = false;
+    next.runToken = (state.stress.runToken || 0) + 1;
+    next.status = saved && saved.result ? saved.status : 'idle';
+    next.statusText = saved && saved.result ? saved.statusText : '准备就绪';
+    state.stress = next;
+    renderStress();
+  }
+
+  const checkToken = ++state.stress.fileCheckToken;
+  const [generatorStat, answerStat] = await Promise.all([
+    window.editorAPI.stat(state.stress.generatorPath),
+    window.editorAPI.stat(state.stress.answerPath)
+  ]);
+  if (checkToken !== state.stress.fileCheckToken || !sameFilePath(state.stress.sourceKey, sourceKey)) return;
+  state.stress.generatorExists = !!(generatorStat && !generatorStat.error && !generatorStat.isDir);
+  state.stress.answerExists = !!(answerStat && !answerStat.error && !answerStat.isDir);
+  syncStressToStore();
+  renderStress();
+}
+
+function stressTabForPath(filePath) {
+  return state.tabs.find((tab) => tab.path && sameFilePath(tab.path, filePath)) || null;
+}
+
+async function createStressHelper(kind) {
+  const sourceKey = stressSourceKeyForTab(activeTab());
+  if (!sourceKey) {
+    toast('请先保存并打开本题源文件', 'error');
+    return;
+  }
+  if (!sameFilePath(state.stress.sourceKey, sourceKey)) await loadStressForActiveTab();
+  const isGenerator = kind === 'generator';
+  const filePath = isGenerator ? state.stress.generatorPath : state.stress.answerPath;
+  const label = isGenerator ? '数据生成器' : '标准答案';
+  const res = await window.editorAPI.ensureEmptyFile(filePath);
+  if (res.error) {
+    toast('创建' + label + '失败：' + res.error, 'error');
+    return;
+  }
+  if (isGenerator) state.stress.generatorExists = true;
+  else state.stress.answerExists = true;
+  syncStressToStore();
+  renderStress();
+  if (state.folderRoot) await refreshTreeKeepExpanded();
+  await openFilePath(filePath);
+  toast(res.created ? '已创建空的' + label + '文件' : label + '文件已存在，已直接打开', 'ok');
+}
+
+function clampInteger(value, min, max, fallback) {
+  const parsed = Math.floor(Number(value));
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
+}
+
+async function saveStressTabs(paths) {
+  for (const filePath of paths) {
+    const tab = stressTabForPath(filePath);
+    if (tab && tab.dirty) {
+      const saved = await saveTab(tab);
+      if (!saved) return false;
+    }
+  }
+  return true;
+}
+
+function stressCommandText(command) {
+  return (command || []).map((part) => String(part).includes(' ') ? '"' + part + '"' : part).join(' ');
+}
+
+async function compileStressTarget(role, filePath, token, sourceKey) {
+  state.stress.statusText = '正在编译' + role + '…';
+  renderStress();
+  appendOutput('正在编译' + role + '：' + pathBase(filePath), 'cmd-line');
+  const res = await window.editorAPI.compile(filePath);
+  if (!isCurrentStressRun(token, sourceKey)) return null;
+  const command = stressCommandText(res.command);
+  if (command) appendOutput('$ ' + command, 'cmd-line');
+  if (!res.ok) {
+    appendOutput(res.output || '编译失败且没有输出。', 'err-line');
+    finishStressRun(token, sourceKey, {
+      status: 'CE',
+      title: role + '编译失败',
+      message: '对拍尚未开始。请修正 ' + pathBase(filePath) + ' 的编译错误。',
+      compileOutput: res.output || '（编译器没有输出）',
+      role
+    });
+    toast(role + '编译失败，对拍未开始', 'error');
+    return null;
+  }
+  appendOutput(res.output || role + '编译成功。', 'ok-line');
+  return res.exePath;
+}
+
+function isCurrentStressRun(token, sourceKey) {
+  return state.stress.running &&
+    token === state.stress.runToken &&
+    sameFilePath(state.stress.sourceKey, sourceKey) &&
+    state.tabs.some((tab) => tab.path && sameFilePath(tab.path, sourceKey));
+}
+
+async function runStressProgram(exePath, cwd, input, role, round, token, sourceKey) {
+  const runId = 'stress-' + token + '-' + round + '-' + role + '-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+  state.stress.activeRunIds.add(runId);
+  try {
+    return await window.editorAPI.runTestCase(
+      exePath,
+      cwd,
+      input,
+      state.stress.timeLimitMs,
+      state.stress.memoryLimitMB,
+      runId
+    );
+  } finally {
+    state.stress.activeRunIds.delete(runId);
+  }
+}
+
+function stressFailureForResult(role, result, round, input) {
+  const common = {
+    title: role + '运行失败',
+    role,
+    round,
+    input,
+    output: result && result.output || '',
+    stderr: result && result.stderr || '',
+    elapsedMs: result && result.elapsedMs,
+    peakMemoryKB: result && result.peakMemoryKB
+  };
+  if (!result || result.error) {
+    return { ...common, status: 'RE', message: result && (result.message || result.error) || '无法启动程序。' };
+  }
+  if (result.memoryExceeded) {
+    return {
+      ...common,
+      status: 'MLE',
+      message: role + '超过内存限制 ' + state.stress.memoryLimitMB + ' MB，已强制终止。'
+    };
+  }
+  if (result.timedOut) {
+    return {
+      ...common,
+      status: 'TLE',
+      message: role + '超过时限 ' + state.stress.timeLimitMs + ' ms，已强制终止。'
+    };
+  }
+  if (result.exitCode !== 0) {
+    const crash = classifyCrash(result.exitCode, result.stderr);
+    return {
+      ...common,
+      status: 'RE',
+      message: role + '异常退出：' + (crash || '退出码 ' + result.exitCode) + '。'
+    };
+  }
+  return null;
+}
+
+function finishStressRun(token, sourceKey, result) {
+  if (token !== state.stress.runToken || !sameFilePath(state.stress.sourceKey, sourceKey)) return false;
+  state.stress.running = false;
+  state.stress.activeRunIds.clear();
+  state.stress.status = result.status;
+  state.stress.statusText = result.message || result.title || '';
+  state.stress.result = result;
+  syncStressToStore();
+  renderStress();
+  return true;
+}
+
+function cancelStressRun(sourceKey, userRequested = true) {
+  if (!state.stress.running || !sameFilePath(state.stress.sourceKey, sourceKey)) return;
+  const round = state.stress.currentRound;
+  state.stress.runToken += 1;
+  state.stress.running = false;
+  for (const runId of state.stress.activeRunIds) {
+    window.editorAPI.cancelTestCase(runId).catch(() => {});
+  }
+  state.stress.activeRunIds.clear();
+  state.stress.status = 'STOPPED';
+  state.stress.statusText = userRequested ? '已由用户停止' : '题目已切换或关闭，对拍已停止';
+  state.stress.result = {
+    status: 'STOPPED',
+    title: '对拍已停止',
+    message: state.stress.statusText,
+    round
+  };
+  syncStressToStore();
+  renderStress();
+}
+
+async function startStressTest() {
+  const current = activeTab();
+  const sourceKey = stressSourceKeyForTab(current);
+  if (!sourceKey || !state.tabs.some((tab) => tab.path && sameFilePath(tab.path, sourceKey))) {
+    toast('请保持本题源文件处于打开状态', 'error');
+    showSidebarView('stress');
+    return;
+  }
+  if (state.stress.running) return;
+  if (!sameFilePath(state.stress.sourceKey, sourceKey)) await loadStressForActiveTab();
+  await loadStressForActiveTab();
+  if (!state.stress.generatorExists || !state.stress.answerExists) {
+    toast('请先创建数据生成器和标准答案文件', 'error');
+    showSidebarView('stress');
+    return;
+  }
+  state.stress.rounds = clampInteger($('stress-rounds').value, 1, 1000000, 100);
+  state.stress.timeLimitMs = clampInteger($('stress-timelimit').value, 1, 600000, 1000);
+  state.stress.memoryLimitMB = clampInteger($('stress-memory').value, 16, 8192, 512);
+  const files = [sourceKey, state.stress.generatorPath, state.stress.answerPath];
+  if (!(await saveStressTabs(files))) return;
+  if (!(await ensureCompiler())) return;
+
+  const token = ++state.stress.runToken;
+  state.stress.running = true;
+  state.stress.activeRunIds.clear();
+  state.stress.currentRound = 0;
+  state.stress.status = 'running';
+  state.stress.statusText = '正在编译三个程序…';
+  state.stress.result = null;
+  syncStressToStore();
+  showSidebarView('stress');
+  renderStress();
+  setOutputVisible(true);
+  switchPanelTab('build');
+  clearOutput();
+  setOpStatus('正在准备对拍…', 'running');
+
+  const sourceExe = await compileStressTarget('本题程序', sourceKey, token, sourceKey);
+  if (!sourceExe) return;
+  const generatorExe = await compileStressTarget('数据生成器', state.stress.generatorPath, token, sourceKey);
+  if (!generatorExe) return;
+  const answerExe = await compileStressTarget('标准答案', state.stress.answerPath, token, sourceKey);
+  if (!answerExe) return;
+  if (!isCurrentStressRun(token, sourceKey)) return;
+  setOpStatus('对拍运行中…', 'running');
+
+  const cwd = pathDir(sourceKey);
+  for (let round = 1; round <= state.stress.rounds; round++) {
+    if (!isCurrentStressRun(token, sourceKey)) return;
+    state.stress.currentRound = round;
+    state.stress.statusText = '正在生成第 ' + round + ' 组数据…';
+    renderStress();
+
+    const generated = await runStressProgram(generatorExe, cwd, '', 'generator', round, token, sourceKey);
+    if (!isCurrentStressRun(token, sourceKey)) return;
+    const generatorFailure = stressFailureForResult('数据生成器', generated, round, '');
+    if (generatorFailure) {
+      setOpStatus('对拍停止：' + generatorFailure.status, 'error');
+      finishStressRun(token, sourceKey, generatorFailure);
+      return;
+    }
+    const input = generated.output || '';
+    state.stress.statusText = 'Test ' + round + '：正在运行本题程序与标准答案…';
+    renderStress();
+
+    const [sourceResult, answerResult] = await Promise.all([
+      runStressProgram(sourceExe, cwd, input, 'source', round, token, sourceKey),
+      runStressProgram(answerExe, cwd, input, 'answer', round, token, sourceKey)
+    ]);
+    if (!isCurrentStressRun(token, sourceKey)) return;
+    const sourceFailure = stressFailureForResult('本题程序', sourceResult, round, input);
+    const answerFailure = stressFailureForResult('标准答案', answerResult, round, input);
+    const failure = sourceFailure || answerFailure;
+    if (failure) {
+      failure.sourceOutput = sourceResult.output || '';
+      failure.answerOutput = answerResult.output || '';
+      failure.sourceStderr = sourceResult.stderr || '';
+      failure.answerStderr = answerResult.stderr || '';
+      failure.sourceElapsedMs = sourceResult.elapsedMs;
+      failure.answerElapsedMs = answerResult.elapsedMs;
+      failure.sourcePeakMemoryKB = sourceResult.peakMemoryKB;
+      failure.answerPeakMemoryKB = answerResult.peakMemoryKB;
+      setOpStatus('对拍停止：' + failure.status, 'error');
+      finishStressRun(token, sourceKey, failure);
+      return;
+    }
+
+    const sourceOutput = normalizeOutput(sourceResult.output);
+    const answerOutput = normalizeOutput(answerResult.output);
+    if (sourceOutput !== answerOutput) {
+      const result = {
+        status: 'WA',
+        title: '第 ' + round + ' 轮输出不一致',
+        message: '本题程序与标准答案首次在第 ' + firstDiffLine(answerOutput, sourceOutput) + ' 行出现不同。',
+        round,
+        input,
+        sourceOutput: sourceResult.output || '',
+        answerOutput: answerResult.output || '',
+        sourceStderr: sourceResult.stderr || '',
+        answerStderr: answerResult.stderr || '',
+        sourceElapsedMs: sourceResult.elapsedMs,
+        answerElapsedMs: answerResult.elapsedMs,
+        sourcePeakMemoryKB: sourceResult.peakMemoryKB,
+        answerPeakMemoryKB: answerResult.peakMemoryKB
+      };
+      setOpStatus('对拍发现错误 ✗', 'error');
+      finishStressRun(token, sourceKey, result);
+      toast('对拍在 Test ' + round + ' 发现答案不一致', 'error');
+      return;
+    }
+  }
+
+  const result = {
+    status: 'AC',
+    title: '全部对拍通过',
+    message: '连续 ' + state.stress.rounds + ' 组随机数据输出一致。',
+    round: state.stress.rounds
+  };
+  setOpStatus('对拍完成 ✓', 'ok');
+  finishStressRun(token, sourceKey, result);
+  toast('对拍完成：' + state.stress.rounds + ' 轮全部通过', 'ok');
+}
+
+function appendStressBlock(parent, label, text, cls) {
+  if (text == null || text === '') return;
+  const block = document.createElement('div');
+  block.className = 'stress-block' + (cls ? ' ' + cls : '');
+  const title = document.createElement('div');
+  title.className = 'stress-block-label';
+  title.textContent = label;
+  const pre = document.createElement('pre');
+  pre.textContent = text;
+  block.appendChild(title);
+  block.appendChild(pre);
+  parent.appendChild(block);
+}
+
+function renderStressResult() {
+  const host = $('stress-result');
+  host.innerHTML = '';
+  const result = state.stress.result;
+  if (!result) {
+    const empty = document.createElement('div');
+    empty.className = 'stress-empty';
+    empty.textContent = state.stress.sourceKey
+      ? '生成器每轮先输出一组标准输入，本题程序与标准答案会同时读取它。输出不同或任一程序异常时，对拍会停在现场。'
+      : '打开本题源文件后，可创建同目录的数据生成器与标准答案。';
+    host.appendChild(empty);
+    return;
+  }
+  const card = document.createElement('div');
+  card.className = 'stress-result-card ' + result.status;
+  const head = document.createElement('div');
+  head.className = 'stress-result-head';
+  const badge = document.createElement('span');
+  badge.className = 'stress-badge ' + result.status;
+  badge.textContent = result.status;
+  const title = document.createElement('span');
+  title.className = 'stress-result-title';
+  title.textContent = result.title || result.status;
+  head.appendChild(badge);
+  head.appendChild(title);
+  card.appendChild(head);
+  if (result.message) {
+    const message = document.createElement('div');
+    message.className = 'stress-result-message';
+    message.textContent = result.message;
+    card.appendChild(message);
+  }
+  const metrics = [];
+  if (result.round) metrics.push('Test ' + result.round);
+  if (result.sourceElapsedMs != null) metrics.push('本题 ' + result.sourceElapsedMs + ' ms' + (fmtMem(result.sourcePeakMemoryKB) ? ' / ' + fmtMem(result.sourcePeakMemoryKB) : ''));
+  if (result.answerElapsedMs != null) metrics.push('标准答案 ' + result.answerElapsedMs + ' ms' + (fmtMem(result.answerPeakMemoryKB) ? ' / ' + fmtMem(result.answerPeakMemoryKB) : ''));
+  if (result.elapsedMs != null) metrics.push((result.role || '程序') + ' ' + result.elapsedMs + ' ms' + (fmtMem(result.peakMemoryKB) ? ' / ' + fmtMem(result.peakMemoryKB) : ''));
+  if (metrics.length) {
+    const metricEl = document.createElement('div');
+    metricEl.className = 'stress-metrics';
+    metricEl.textContent = metrics.join(' · ');
+    card.appendChild(metricEl);
+  }
+  appendStressBlock(card, '触发输入', result.input);
+  appendStressBlock(card, '本题程序输出', result.sourceOutput);
+  appendStressBlock(card, '标准答案输出', result.answerOutput);
+  appendStressBlock(card, '程序输出', result.output);
+  appendStressBlock(card, '本题程序 stderr', result.sourceStderr, 'stderr');
+  appendStressBlock(card, '标准答案 stderr', result.answerStderr, 'stderr');
+  appendStressBlock(card, 'stderr', result.stderr, 'stderr');
+  appendStressBlock(card, '编译器输出', result.compileOutput, 'stderr');
+  host.appendChild(card);
+}
+
+function renderStress() {
+  const hasSource = !!state.stress.sourceKey;
+  const running = state.stress.running;
+  $('stress-rounds').value = String(state.stress.rounds);
+  $('stress-timelimit').value = String(state.stress.timeLimitMs);
+  $('stress-memory').value = String(state.stress.memoryLimitMB);
+  $('stress-source-file').textContent = hasSource ? pathBase(state.stress.sourceKey) : '未打开源文件';
+  $('stress-source-file').title = state.stress.sourceKey || '';
+  $('stress-generator-file').textContent = state.stress.generatorExists ? pathBase(state.stress.generatorPath) : '尚未创建';
+  $('stress-generator-file').title = state.stress.generatorPath || '';
+  $('stress-answer-file').textContent = state.stress.answerExists ? pathBase(state.stress.answerPath) : '尚未创建';
+  $('stress-answer-file').title = state.stress.answerPath || '';
+  $('btn-stress-generator').textContent = state.stress.generatorExists ? '打开' : '＋ 新增数据生成器';
+  $('btn-stress-answer').textContent = state.stress.answerExists ? '打开' : '＋ 新增标准答案';
+  $('btn-stress-generator').disabled = !hasSource || running;
+  $('btn-stress-answer').disabled = !hasSource || running;
+  $('btn-stress-run').disabled = !hasSource || running || !state.stress.generatorExists || !state.stress.answerExists;
+  $('btn-stress-stop').disabled = !running;
+  $('stress-rounds').disabled = !hasSource || running;
+  $('stress-timelimit').disabled = !hasSource || running;
+  $('stress-memory').disabled = !hasSource || running;
+  $('stress-counter').textContent = 'Test ' + state.stress.currentRound;
+  $('stress-status-text').textContent = state.stress.statusText || '';
+  const live = $('stress-live');
+  live.className = running ? 'running' : (state.stress.status || 'idle');
+  const progress = state.stress.rounds > 0 ? Math.min(100, state.stress.currentRound / state.stress.rounds * 100) : 0;
+  $('stress-progress-bar').style.width = progress + '%';
+  renderStressResult();
 }
 
 function showTestCaseModal({ title, button, name, input, expected }) {
@@ -3767,6 +4448,7 @@ function wireUi() {
   });
   $('ab-explorer').addEventListener('click', () => showSidebarView('explorer'));
   $('ab-tests').addEventListener('click', () => showSidebarView('tests'));
+  $('ab-stress').addEventListener('click', () => showSidebarView('stress'));
   $('ab-debug').addEventListener('click', () => showSidebarView('debug'));
   $('btn-debug-start').addEventListener('click', () => startDebugging());
   $('btn-debug-pause').addEventListener('click', () => runDebugAction('pause'));
@@ -3813,6 +4495,28 @@ function wireUi() {
   });
   $('tests-timelimit').addEventListener('change', (e) => {
     state.tests.timeLimitMs = parseInt(e.target.value, 10) || 1000;
+  });
+  $('btn-stress-generator').addEventListener('click', () => createStressHelper('generator'));
+  $('btn-stress-answer').addEventListener('click', () => createStressHelper('answer'));
+  $('btn-stress-run').addEventListener('click', () => startStressTest());
+  $('btn-stress-stop').addEventListener('click', () => {
+    cancelStressRun(state.stress.sourceKey, true);
+    toast('已停止对拍', 'ok');
+  });
+  $('stress-rounds').addEventListener('change', (e) => {
+    state.stress.rounds = clampInteger(e.target.value, 1, 1000000, 100);
+    syncStressToStore();
+    renderStress();
+  });
+  $('stress-timelimit').addEventListener('change', (e) => {
+    state.stress.timeLimitMs = clampInteger(e.target.value, 1, 600000, 1000);
+    syncStressToStore();
+    renderStress();
+  });
+  $('stress-memory').addEventListener('change', (e) => {
+    state.stress.memoryLimitMB = clampInteger(e.target.value, 16, 8192, 512);
+    syncStressToStore();
+    renderStress();
   });
   $('sb-flags').addEventListener('click', () => runCommand('compile-settings'));
   $('tests-manual-input').addEventListener('input', (e) => {
@@ -3891,6 +4595,8 @@ function wireUi() {
   window.__runTests = () => runAllTests();
   window.__newFile = () => newFile();
   window.__tabKeys = () => state.tabs.map((t) => t.key);
+  window.__closeTab = (key) => closeTab(key);
+  window.__closeActiveTab = () => state.activeKey ? closeTab(state.activeKey) : Promise.resolve();
   window.__activateTab = (key) => activateTab(key);
   window.__testsByFileKeys = () => [...state.testsByFile.keys()];
   window.__testStatuses = () => state.tests.cases.map((c) => c.status);
@@ -3943,6 +4649,46 @@ function wireUi() {
   };
   window.__testCaseNames = () => state.tests.cases.map((c) => c.name);
   window.__sidebarView = () => state.sidebarView;
+  window.__stressCreate = (kind) => createStressHelper(kind);
+  window.__stressRun = () => startStressTest();
+  window.__stressStop = () => cancelStressRun(state.stress.sourceKey, true);
+  window.__stressSet = ({ rounds, timeLimitMs, memoryLimitMB } = {}) => {
+    if (rounds != null) state.stress.rounds = clampInteger(rounds, 1, 1000000, 100);
+    if (timeLimitMs != null) state.stress.timeLimitMs = clampInteger(timeLimitMs, 1, 600000, 1000);
+    if (memoryLimitMB != null) state.stress.memoryLimitMB = clampInteger(memoryLimitMB, 16, 8192, 512);
+    syncStressToStore();
+    renderStress();
+  };
+  window.__stressState = () => ({
+    sourceKey: state.stress.sourceKey,
+    generatorPath: state.stress.generatorPath,
+    answerPath: state.stress.answerPath,
+    generatorExists: state.stress.generatorExists,
+    answerExists: state.stress.answerExists,
+    rounds: state.stress.rounds,
+    timeLimitMs: state.stress.timeLimitMs,
+    memoryLimitMB: state.stress.memoryLimitMB,
+    running: state.stress.running,
+    currentRound: state.stress.currentRound,
+    status: state.stress.status,
+    statusText: state.stress.statusText,
+    result: state.stress.result
+  });
+  window.__panelState = () => ({
+    activeKey: state.activeKey,
+    tabCount: state.tabs.length,
+    sidebarView: state.sidebarView,
+    testsCount: state.tests.cases.length,
+    testsRunning: state.tests.running,
+    testsRunKey: state.tests.runKey,
+    testRunDisabled: $('btn-tests-run').disabled,
+    testAddDisabled: $('btn-tests-add').disabled,
+    stressSourceKey: state.stress.sourceKey,
+    stressRunning: state.stress.running,
+    stressStatus: state.stress.status,
+    debugStatus: state.debug.status,
+    debugTargetFile: state.debug.targetFile
+  });
   window.__saveAllDirty = (opts) => saveAllDirty(opts);
   window.__dirtyCount = () => state.tabs.filter((t) => t.dirty).length;
   window.__debugStart = () => startDebugging();
@@ -3960,6 +4706,7 @@ function wireUi() {
   renderDebugVariables();
   renderDebugStack();
   renderDebugBreakpoints();
+  renderStress();
   setDebugStatus('idle', '未启动');
   updateExplorerActions();
   setInterval(() => {

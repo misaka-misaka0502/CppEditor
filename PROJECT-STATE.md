@@ -34,7 +34,7 @@
 
 - **静态服务器**：主进程起 http server（127.0.0.1 随机端口），`/vs/*` 映射到 `node_modules/monaco-editor/min/vs`，页面用 AMD `require(['vs/editor/editor.main'])` 加载 Monaco。**`/vs/*` 映射目标是 `min/vs` 目录（含 vs 层），不是 min 本身**。
 - **背景资源**：`background:getSettings/setSettings/previewSettings` 统一归一化配置并展开文件夹、`~`、环境变量和 `file://`；本地背景通过随机端口静态服务器的 `/background-asset/<base64url-path>/<name>` 只读路由加载，渲染层不直接访问文件系统。
-- **评测器协议**：`runner-helper.exe <timeout_ms> <stdin_file> <stdout_file> <stderr_file> <exe>`；stdout 协议行：`TIMEOUT`、`PEAK_MEMORY <bytes>`；退出码 = 子进程退出码。评测器按源码 mtime 自动重编译（`-lpsapi`）。
+- **评测器协议**：`runner-helper.exe <timeout_ms> <memory_limit_bytes|0> <stdin_file> <stdout_file> <stderr_file> <exe>`；stdout 协议行：`TIMEOUT`、`MEMORY_LIMIT`、`PEAK_MEMORY <bytes>`；退出码 = 子进程退出码。评测器按源码 mtime 自动重编译（`-lpsapi`），使用 Job Object 统计并限制整个进程树的峰值内存。
 - **companion 监听**：启动时绑定 competitive-companion 全部默认端口：1327/4244/6174/10042/10043/10045/27121；POST JSON（name/url/group/timeLimit/memoryLimit/tests）→ `companion:problem` 事件 → 渲染层导入。
 - **调试协议**：主进程以 MI2 启动当前编译器同目录的 `gdb.exe`，专用调试编译固定为 `-O0 -g3 -fno-omit-frame-pointer`；GDB Python 符号行信息用于过滤尚未开始生命周期的局部变量，libstdc++ pretty-printer + var-object 用于展开 STL 容器。
 - **持久化**（`%APPDATA%\CppEditor\`）：
@@ -59,6 +59,14 @@
 - 输入源：全部用例 / 手动输入 / 文件输入（.in）
 - 导入样例文件夹（.in/.out 或 .ans 配对）
 - 用例持久化键为文件路径；**未命名标签页（untitled-N）用例仅会话内保留，不落盘**
+
+### 对拍系统（左侧「对拍」视图）
+- 对拍以本题源文件路径为身份；同一题的源程序、`题名.gen.cpp` 和 `题名.brute.cpp` 共用一份会话状态，关闭本题源文件后停止运行、清除结果并返回资源管理器
+- 「新增数据生成器」与「新增标准答案」在源文件同目录创建空文件；已有文件只打开、不覆盖
+- 开始后按当前统一编译选项依次编译三份程序；每轮执行生成器，将其 stdout 同时输入本题程序与标准答案，再按测试模块的输出归一化规则比较
+- 可配置轮数、单程序时限与内存限制；`Test N` 实时更新当前轮次和进度
+- 状态：全部一致 AC；输出不同 WA；异常退出 RE；超时 TLE；超内存 MLE；编译失败 CE；手动或题目关闭停止 STOPPED
+- 失败卡片保存触发输入、双方 stdout/stderr、首次不同行、耗时、峰值内存和编译器输出；停止操作通过独立 runId 终止当前 helper 与整个子进程树
 
 ### 编译（F5 运行 / F6 测试共用）
 - 编译选项弹窗（齿轮 → 编译选项…）：优化级别 O0~O3、标准 C++17/20/23/GNU++20、警告级别、`-g`、错误检测（越界断言 `-D_GLIBCXX_ASSERTIONS`；本机无 libubsan/libasan，sanitizer 选项自动隐藏）、自定义参数
@@ -145,6 +153,7 @@
 | `--lint-dom-test` + `--lint-dom-file` | 波浪线 DOM（border 透明检查） |
 | `--debug-test` + `--debug-test-file`（可加 `--debug-test-shot`） | 真实 GDB 断点、作用域生命周期、step/finish/next、STL 展开/悬浮、SIGSEGV 行号与异常 UI |
 | `--background-test`（可加 `--background-test-shot`） | 隔离配置下验证五区域、本地目录递归、环境变量/file/Data URL、轮播/下一张/暂停、逐图样式、设置弹窗、持久化合并与禁用恢复；截图同时生成主界面和 `-modal` 设置页 |
+| `--stress-test=<结果文件>` | 隔离临时题目验证辅助文件创建、AC/WA/CE/RE/TLE/MLE、手动停止与关闭本题后清空 |
 | `--screenshot` + `--sample` | 截图（像素验证用） |
 
 ## 七、快捷键
@@ -153,7 +162,6 @@ F5 编译运行 · F6 运行全部测试 · F7/Shift+F7 开始继续/暂停调�
 
 ## 八、已知限制与待办
 
-- **对拍系统**（正解+暴力+生成器）——最优先的 v1.1 候选
 - 模板一键插入
 - 打包分发（electron-builder）
 - 洛谷等 OJ 提交
@@ -219,3 +227,10 @@ F5 编译运行 · F6 运行全部测试 · F7/Shift+F7 开始继续/暂停调�
 - **首屏提速**：Monaco 静态资源改为可长期缓存（immutable），后续启动复用磁盘缓存；启动时评测器改为后台异步编译（原为 `spawnSync` 会阻塞主进程）；窗口 2.5 秒兜底显示
 - **最大化布局**：窗口 resize 后强制 `editor.layout()`，避免最大化后比例失调
 - 新增启动加载提示遮罩（loading-overlay），就绪后自动隐藏
+
+### 对拍功能（v1.1）
+- 新增独立对拍活动栏与题目级会话状态
+- 自动创建 `.gen.cpp` 数据生成器和 `.brute.cpp` 标准答案，安全保留已存在文件
+- 三程序统一编译、逐轮随机数据管线、实时 `Test N` 进度
+- 完整支持 AC/WA/CE/RE/TLE/MLE/STOPPED 彩色结果与失败现场
+- `runner-helper.c` 增加 Job Object 内存限额监控；停止对拍、关闭题目或关闭窗口时会终止当前进程树

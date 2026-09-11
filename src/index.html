@@ -72,6 +72,9 @@
       <button class="ab-btn" id="ab-tests" title="测试 (F6)">
         <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
       </button>
+      <button class="ab-btn" id="ab-stress" title="对拍">
+        <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M7.4 6H4V4h4.2l8.4 12H20v2h-4.4L7.4 6zm8.2-2H20v2h-3.4l-2.15 3.07-1.22-1.74L15.6 4zM9.55 14.93l1.22 1.74L9.6 18H4v-2h4.6l.95-1.07z"/></svg>
+      </button>
       <button class="ab-btn" id="ab-debug" title="运行与调试 (F7)">
         <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M8 5v14l8-7-8-7zm10.5 3.5-1.4 1.4c.25.65.4 1.36.4 2.1s-.15 1.45-.4 2.1l1.4 1.4c.62-1.03 1-2.22 1-3.5s-.38-2.47-1-3.5zM5.5 8.5c-.62 1.03-1 2.22-1 3.5s.38 2.47 1 3.5l1.4-1.4A5.9 5.9 0 016.5 12c0-.74.15-1.45.4-2.1L5.5 8.5z"/></svg>
       </button>
@@ -141,6 +144,51 @@
             </div>
           </div>
         </div>
+      </div>
+      <div id="view-stress" class="sidebar-view">
+        <div id="stress-head">
+          <span class="sh-title">对拍</span>
+          <div class="stress-head-btns">
+            <button id="btn-stress-run" title="开始对拍">▶</button>
+            <button id="btn-stress-stop" disabled title="停止对拍">■</button>
+          </div>
+        </div>
+        <div id="stress-config">
+          <label for="stress-rounds">次数</label>
+          <input id="stress-rounds" type="number" min="1" max="1000000" step="1" value="100">
+          <label for="stress-timelimit">时限</label>
+          <select id="stress-timelimit">
+            <option value="500">500 ms</option>
+            <option value="1000" selected>1000 ms</option>
+            <option value="2000">2000 ms</option>
+            <option value="3000">3000 ms</option>
+            <option value="5000">5000 ms</option>
+          </select>
+          <label for="stress-memory">内存</label>
+          <div class="stress-memory-field"><input id="stress-memory" type="number" min="16" max="8192" step="16" value="512"><span>MB</span></div>
+        </div>
+        <div id="stress-files">
+          <div class="stress-file-row source">
+            <div class="stress-file-kind">本题程序</div>
+            <div id="stress-source-file" class="stress-file-name">未打开源文件</div>
+          </div>
+          <div class="stress-file-row generator">
+            <div class="stress-file-kind">数据生成器</div>
+            <div id="stress-generator-file" class="stress-file-name">尚未创建</div>
+            <button id="btn-stress-generator">＋ 新增数据生成器</button>
+          </div>
+          <div class="stress-file-row answer">
+            <div class="stress-file-kind">标准答案</div>
+            <div id="stress-answer-file" class="stress-file-name">尚未创建</div>
+            <button id="btn-stress-answer">＋ 新增标准答案</button>
+          </div>
+        </div>
+        <div id="stress-live" class="idle">
+          <div id="stress-counter">Test 0</div>
+          <div id="stress-status-text">请先打开一个已保存的 C++ 源文件</div>
+          <div class="stress-progress"><div id="stress-progress-bar"></div></div>
+        </div>
+        <div id="stress-result"></div>
       </div>
       <div id="view-debug" class="sidebar-view">
         <div id="debug-head">

@@ -1,7 +1,7 @@
 /* CppEditor 测试运行器（Windows）
  * 用途：抑制 Windows 错误报告弹窗，带超时运行被测程序，输出重定向到文件。
- * 用法：runner-helper.exe <timeout_ms> <stdin_file|-> <stdout_file> <stderr_file> <exe> [args...]
- * 约定：正常结束时 helper 退出码 = 子进程退出码；超时时打印 TIMEOUT 并退出。
+ * 用法：runner-helper.exe <timeout_ms> <memory_limit_bytes|0> <stdin_file|-> <stdout_file> <stderr_file> <exe> [args...]
+ * 约定：正常结束时 helper 退出码 = 子进程退出码；超时时打印 TIMEOUT，超内存时打印 MEMORY_LIMIT。
  */
 #include <windows.h>
 #include <stdio.h>
@@ -28,18 +28,19 @@ int main(int argc, char **argv) {
     /* 关键：抑制子进程的错误弹窗（“已停止工作”对话框等） */
     SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
 
-    if (argc < 6) {
-        printf("usage: runner-helper timeout_ms stdin stdout stderr exe [args...]\n");
+    if (argc < 7) {
+        printf("usage: runner-helper timeout_ms memory_limit_bytes stdin stdout stderr exe [args...]\n");
         return 2;
     }
     DWORD timeout = (DWORD)strtoul(argv[1], NULL, 10);
-    const char *inPath = argv[2];
-    const char *outPath = argv[3];
-    const char *errPath = argv[4];
+    unsigned long long memoryLimit = _strtoui64(argv[2], NULL, 10);
+    const char *inPath = argv[3];
+    const char *outPath = argv[4];
+    const char *errPath = argv[5];
 
     char cmd[32768] = { 0 };
     size_t pos = 0;
-    for (int i = 5; i < argc && pos < sizeof(cmd) - 4; i++) {
+    for (int i = 6; i < argc && pos < sizeof(cmd) - 4; i++) {
         size_t l = strlen(argv[i]);
         if (pos + l + 3 > sizeof(cmd) - 2) break;
         int quote = strpbrk(argv[i], " \t\"") != NULL;
@@ -103,44 +104,55 @@ int main(int argc, char **argv) {
 
     DWORD code = 0xC0000000;
     SIZE_T peak = 0;
+    int timedOut = 0;
+    int memoryExceeded = 0;
+    ULONGLONG startTick = GetTickCount64();
 
     if (inJob) {
-        DWORD wait = WaitForSingleObject(pi.hProcess, timeout);
-        if (wait == WAIT_TIMEOUT) {
-            TerminateProcess(pi.hProcess, 0xC0000409);
-            WaitForSingleObject(pi.hProcess, 3000);
-            printf("TIMEOUT\n");
-            fflush(stdout);
-        } else {
-            GetExitCodeProcess(pi.hProcess, &code);
+        for (;;) {
+            DWORD wait = WaitForSingleObject(pi.hProcess, 20);
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION q;
+            memset(&q, 0, sizeof(q));
+            if (QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &q, sizeof(q), NULL)) {
+                if (q.PeakJobMemoryUsed > peak) peak = q.PeakJobMemoryUsed;
+                if (memoryLimit > 0 && (unsigned long long)q.PeakJobMemoryUsed > memoryLimit) {
+                    memoryExceeded = 1;
+                    TerminateJobObject(job, 0xC0000017);
+                    break;
+                }
+            }
+            if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED) break;
+            if (GetTickCount64() - startTick >= timeout) {
+                timedOut = 1;
+                TerminateJobObject(job, 0xC0000409);
+                break;
+            }
         }
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION q;
-        memset(&q, 0, sizeof(q));
-        if (QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &q, sizeof(q), NULL)) {
-            peak = q.PeakJobMemoryUsed;
+        WaitForSingleObject(pi.hProcess, 3000);
+        if (!timedOut && !memoryExceeded) {
+            GetExitCodeProcess(pi.hProcess, &code);
         }
     } else {
         /* Job 不可用时退化为轮询子进程工作集 */
         HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pi.dwProcessId);
-        int timedOut = 0;
         if (h) {
             for (;;) {
                 PROCESS_MEMORY_COUNTERS pmc;
                 if (GetProcessMemoryInfo(h, &pmc, sizeof(pmc)) && pmc.WorkingSetSize > peak) {
                     peak = pmc.WorkingSetSize;
                 }
+                if (memoryLimit > 0 && (unsigned long long)peak > memoryLimit) {
+                    memoryExceeded = 1;
+                    TerminateProcess(pi.hProcess, 0xC0000017);
+                    break;
+                }
                 DWORD wr = WaitForSingleObject(pi.hProcess, 20);
                 if (wr == WAIT_OBJECT_0) break;
                 if (wr == WAIT_FAILED) break;
-                if (wr == WAIT_TIMEOUT && GetTickCount64() > 0) {
-                    /* 检查是否超时 */
-                    static ULONGLONG startTick = 0;
-                    if (startTick == 0) startTick = GetTickCount64();
-                    if (GetTickCount64() - startTick >= timeout) {
-                        timedOut = 1;
-                        TerminateProcess(pi.hProcess, 0xC0000409);
-                        break;
-                    }
+                if (GetTickCount64() - startTick >= timeout) {
+                    timedOut = 1;
+                    TerminateProcess(pi.hProcess, 0xC0000409);
+                    break;
                 }
             }
             PROCESS_MEMORY_COUNTERS pmc;
@@ -149,14 +161,13 @@ int main(int argc, char **argv) {
             }
             CloseHandle(h);
         }
-        if (timedOut) {
-            printf("TIMEOUT\n");
-            fflush(stdout);
-        } else {
+        if (!timedOut && !memoryExceeded) {
             GetExitCodeProcess(pi.hProcess, &code);
         }
     }
 
+    if (timedOut) printf("TIMEOUT\n");
+    if (memoryExceeded) printf("MEMORY_LIMIT\n");
     printf("PEAK_MEMORY %llu\n", (unsigned long long)peak);
     fflush(stdout);
     if (job) CloseHandle(job);
