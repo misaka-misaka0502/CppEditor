@@ -85,7 +85,10 @@
 - 编译缓存：`state.lastCompiled` 按文件 versionId 复用；编译选项变更时清空
 
 ### 运行
-- F5：面板集成终端（stdin 行输入、Ctrl+C 停止）或独立控制台（bat+cmd，`pause` 保持窗口）；菜单/齿轮可切换运行位置
+- F5 默认在 PowerShell 终端中启动程序。菜单或齿轮可切换为独立控制台。
+- terminal-host.js 通过 node-pty 管理每个 PowerShell 和 ConPTY，src/terminal.js 与 terminal.css 负责 xterm.js、多会话、键盘和面板大小。先加载终端脚本，再加载 Monaco 的 AMD loader。
+- PowerShell 通过 ProcessStartInfo 启动当前程序并继承控制台。程序退出或 Ctrl+C 中断后，首次提示符发回带随机标识的 OSC 633 完成通知。F6 与对拍仍走独立评测进程。
+- npm run test:terminal 在隔离的 Electron 窗口中测试交互、F5 和 F6。
 
 ### GDB 断点调试（F7）
 - Monaco 行号槽/F9 切换断点；F7 开始或继续、Shift+F7 暂停、F10 跳过、F11 进入、Shift+F11 跳出、Shift+F5 停止

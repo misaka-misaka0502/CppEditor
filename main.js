@@ -27,6 +27,8 @@ const CF_BASE = 'https://codeforces.com';
 const CF_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
+const {TerminalHost, dependencies: terminalAssets} = require('./terminal-host');
+const TERMINAL_TEST = process.argv.includes('--terminal-test') && !!process.env.EDITOR_TERMINAL_TEST_ROOT;
 const ROOT = __dirname;
 const SRC_DIR = path.join(ROOT, 'src');
 const MONACO_DIR = path.join(ROOT, 'node_modules', 'monaco-editor', 'min', 'vs');
@@ -240,7 +242,7 @@ function buildLintArgs(tmpFile, file) {
 }
 
 let runMode = 'panel'; // 'panel' = 集成终端面板, 'console' = 独立控制台窗口
-let activeProcess = null;
+const terminals = new TerminalHost(() => mainWindow, TERMINAL_TEST);
 let activeLintProc = null;
 const activeLintTempFiles = new Set();
 const activeCaseProcesses = new Map();
@@ -541,7 +543,7 @@ function compileDebugFile(file) {
 
 async function startDebugSession(options) {
   await debugSession.stop();
-  if (activeProcess) stopProcess();
+  if (terminals.task) terminals.close(terminals.task.id);
   const file = options && options.file ? path.resolve(options.file) : '';
   if (!file || !fs.existsSync(file)) {
     return { ok: false, error: 'source-not-found', output: '找不到要调试的源文件。' };
@@ -643,7 +645,7 @@ function launchExe(exePath, cwd) {
   return { ok: true, bat };
 }
 
-// ---------- 集成终端（管道式 stdin/stdout） ----------
+// ---------- 解析编译、检查与离线评测输出 ----------
 function decodeOutput(buf) {
   const utf8 = buf.toString('utf8');
   if (utf8.includes('\uFFFD')) {
@@ -656,60 +658,14 @@ function decodeOutput(buf) {
   return utf8;
 }
 
-function startProcess(exePath, cwd) {
-  return new Promise((resolve) => {
-    if (activeProcess) {
-      resolve({ error: 'already-running' });
-      return;
-    }
-    if (!exePath || !fs.existsSync(exePath)) {
-      resolve({ error: 'exe-not-found', message: '找不到可执行文件：' + exePath });
-      return;
-    }
-    const send = (channel, data) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send(channel, data);
-      }
-    };
-    const proc = child_process.spawn(exePath, [], {
-      cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true
-    });
-    activeProcess = proc;
-    proc.stdout.on('data', (d) => send('run:output', decodeOutput(d)));
-    proc.stderr.on('data', (d) => send('run:output', decodeOutput(d)));
-    proc.on('error', (err) => {
-      activeProcess = null;
-      resolve({ ok: false, error: err.message });
-      send('run:exit', -1);
-    });
-    proc.on('spawn', () => {
-      resolve({ ok: true, pid: proc.pid });
-    });
-    proc.on('close', (code) => {
-      activeProcess = null;
-      send('run:exit', code === null ? -1 : code);
-    });
-  });
-}
-
-function stopProcess() {
-  if (!activeProcess) return { ok: false, error: 'not-running' };
-  const pid = activeProcess.pid;
+function startProcess(exePath, cwd, dimensions) {
+  if (terminals.task || debugSession.active) return {ok:false,error:'请先停止当前程序或调试会话。'};
+  if (!exePath || !fs.existsSync(exePath)) return {ok:false,error:'找不到文件：' + exePath};
   try {
-    child_process.spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], {
-      windowsHide: true,
-      timeout: 10000
-    });
-  } catch {
-    try {
-      activeProcess.kill();
-    } catch {
-      /* 忽略 */
-    }
+    return terminals.open({...dimensions, cwd}, {command:[path.resolve(exePath)]});
+  } catch (error) {
+    return {ok:false, error:error.message};
   }
-  return { ok: true };
 }
 
 // ---------- 测试运行器（用例/手动/文件输入 + 计时 + 超时） ----------
@@ -1568,6 +1524,9 @@ function createStaticServer() {
       if (urlPath === '/' || urlPath === '/index.html') {
         base = SRC_DIR;
         relative = 'index.html';
+      } else if (terminalAssets.has(urlPath)) {
+        base = path.join(ROOT,'node_modules');
+        relative = terminalAssets.get(urlPath);
       } else if (urlPath.startsWith('/vs/')) {
         base = MONACO_DIR;
         relative = urlPath.slice('/vs/'.length);
@@ -1655,6 +1614,7 @@ function listChildren(dir) {
 }
 
 function registerIpc() {
+  terminals.register(ipcMain);
   ipcMain.handle('fs:readFile', (_e, p) => {
     try {
       return { path: p, name: path.basename(p), content: fs.readFileSync(p, 'utf8') };
@@ -1900,17 +1860,13 @@ function registerIpc() {
 
   ipcMain.handle('run:launch', (_e, exePath, cwd) => launchExe(exePath, cwd));
 
-  ipcMain.handle('run:start', (_e, exePath, cwd) => startProcess(exePath, cwd));
-
-  ipcMain.handle('run:stdin', (_e, text) => {
-    if (activeProcess && activeProcess.stdin && activeProcess.stdin.writable) {
-      activeProcess.stdin.write(text);
-      return { ok: true };
-    }
-    return { ok: false, error: 'not-running' };
+  ipcMain.handle('run:start', (event, file, cwd, dimensions) => {
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame)
+      return {ok:false};
+    return startProcess(file, cwd, dimensions);
   });
 
-  ipcMain.handle('run:stop', () => stopProcess());
+  ipcMain.handle('run:stop', () => terminals.stop());
 
   ipcMain.handle('app:getRunMode', () => runMode);
 
@@ -2195,7 +2151,7 @@ function buildMenu(win) {
         { label: '切换输出面板', accelerator: 'Ctrl+J', click: () => send('toggle-output') },
         { type: 'separator' },
         {
-          label: '在集成面板中运行',
+          label: '在 PowerShell 终端中运行',
           type: 'radio',
           checked: runMode === 'panel',
           click: () => {
@@ -2223,6 +2179,9 @@ function buildMenu(win) {
     {
       label: '视图(&V)',
       submenu: [
+        { label: '切换输出面板', accelerator: 'Ctrl+J', click: () => send('toggle-output') },
+        { label: 'PowerShell 终端', click: () => send('toggle-terminal') },
+        { label: '新建终端', click: () => send('new-terminal') },
         { label: '切换侧边栏', accelerator: 'CmdOrCtrl+B', click: () => send('toggle-sidebar') },
         { label: '切换迷你地图', accelerator: 'CmdOrCtrl+Shift+M', click: () => send('toggle-minimap') },
         { label: '切换自动换行', accelerator: 'Alt+Z', click: () => send('toggle-wrap') },
@@ -2286,6 +2245,8 @@ function createWindow(server) {
     titleBarOverlay: { color: '#1e1f24', symbolColor: '#c8ccd4', height: 38 },
     webPreferences: {
       preload: path.join(ROOT, 'preload.js'),
+      offscreen: TERMINAL_TEST,
+      backgroundThrottling: !TERMINAL_TEST,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false
@@ -2293,6 +2254,10 @@ function createWindow(server) {
   });
 
   mainWindow = win;
+  win.webContents.on('did-start-navigation', (_event, details) => {
+    if (details.isMainFrame && !details.isSameDocument) terminals.dispose();
+  });
+  win.webContents.on('render-process-gone', () => terminals.dispose());
   // 关闭整个编辑器前，静默保存所有已修改且有磁盘路径的文件（不弹窗）。
   // 未命名的 scratch 标签页没有磁盘路径，不参与自动保存。
   let closeSaveStarted = false;
@@ -2320,10 +2285,10 @@ function createWindow(server) {
     })();
   });
   win.loadURL(`http://127.0.0.1:${server.address().port}/index.html`);
-  win.once('ready-to-show', () => win.show());
+  if (!TERMINAL_TEST) win.once('ready-to-show', () => win.show());
   // 冷启动时首帧可能较慢，兜底尽快显示窗口（否则用户会感觉“卡住打不开”）
   setTimeout(() => {
-    if (!win.isDestroyed() && !win.isVisible()) win.show();
+    if (!TERMINAL_TEST && !win.isDestroyed() && !win.isVisible()) win.show();
   }, 2500);
   // 页面就绪后补发启动期间收到的 companion 题目数据
   waitForAppReady(win, 20000).then((ok) => {
@@ -2333,6 +2298,7 @@ function createWindow(server) {
     }
   });
   win.on('closed', () => {
+    terminals.dispose();
     debugSession.stop();
     cancelAllTestCases();
     if (mainWindow === win) mainWindow = null;
@@ -2351,8 +2317,9 @@ function createWindow(server) {
     console.log(`[renderer:${level}] ${message}`);
   });
 
+  win.webContents.on('will-navigate', e => e.preventDefault());
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    if (/^https?:/i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
 
@@ -2482,6 +2449,25 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
+    if (TERMINAL_TEST) {
+      let status = 0;
+      try {
+        registerIpc();
+        const win = createWindow(await createStaticServer());
+        if (!await waitForAppReady(win,20000)) throw Error('Editor not ready');
+        await require('./tests/terminal')({win,app,terminals});
+        console.log('TERMINAL_TESTS_OK');
+      } catch (err) {
+        status = 1;
+        console.error(err.stack || err);
+      } finally {
+        terminals.dispose();
+        await debugSession.stop();
+        if (languageManager) await languageManager.stop(false);
+        app.exit(status);
+      }
+      return;
+    }
     const testLog = path.join(app.getPath('temp'), 'cppeditor-test.log');
     const log = (msg) => fs.appendFileSync(testLog, msg + '\n', 'utf8');
     log('argv=' + JSON.stringify(process.argv));
@@ -3145,11 +3131,11 @@ if (!gotLock) {
           `const run = await window.__startProgram(compile.exePath, ${JSON.stringify(path.dirname(uiTestFile))});` +
           'out.runStarted = !!(run && run.ok);' +
           'await new Promise(r => setTimeout(r, 700));' +
-          "out.termText = document.getElementById('term-output').textContent;" +
-          "const inputOk = await window.editorAPI.sendStdin('Codex\\n');" +
-          'out.stdinOk = !!(inputOk && inputOk.ok);' +
+          "out.termText = window.__terminalText();" +
+          "const inputOk = window.__terminalInput('Codex\\r');" +
+          'out.stdinOk = !!inputOk;' +
           'await new Promise(r => setTimeout(r, 700));' +
-          "out.termText2 = document.getElementById('term-output').textContent;" +
+          "out.termText2 = window.__terminalText();" +
           'await window.editorAPI.stopProcess();' +
           "const ed = window.__editor;" +
           "out.snippetProbe = (function(){ try { var c = ed.getContribution('snippetController2'); return c ? Object.getOwnPropertyNames(Object.getPrototypeOf(c)) : null; } catch(e){ return 'err:' + e.message; } })();" +
@@ -3974,6 +3960,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
+  terminals.dispose();
   cleanupActiveLint();
   if (languageManager) languageManager.stop(false);
 });

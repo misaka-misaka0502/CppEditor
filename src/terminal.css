@@ -1,0 +1,64 @@
+/* Bottom panel and shared terminal controls. */
+#output-panel {
+  height: var(--bottom-height, clamp(190px, 30vh, 350px));
+  min-height: 124px;
+  max-height: calc(100% - 110px);
+}
+#panel-grip {
+  position: absolute;
+  inset: -3px 0 auto;
+  height: 6px;
+  cursor: ns-resize;
+  touch-action: none;
+  z-index: 26;
+}
+#panel-grip::before { content: ''; position: absolute; inset: 2px 0 auto; height: 2px; }
+#panel-grip:hover::before, #panel-grip.dragging::before { background: var(--accent); }
+#output-head { height: 33px; }
+#output-head .op-status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#output-head .op-tabs, #output-head .op-actions { flex-shrink: 0; }
+#terminal-tools, #output-panel.show-terminal #op-status { display: none; }
+#output-panel.show-terminal #terminal-tools { display: flex; align-items: center; gap: 3px; }
+#output-panel.show-terminal .op-actions { align-items: center; gap: 4px; }
+#terminal-tools button:not([hidden]) {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 24px; min-width: 24px; padding: 0 4px; color: var(--text);
+  border: none; border-radius: 4px;
+}
+#terminal-tools svg {
+  width: 16px; height: 16px; fill: none; stroke: currentColor;
+  stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.4;
+}
+#terminal-tools button:hover { background: #ffffff13; }
+#terminal-tools #btn-term-stop { color: var(--red); }
+#terminal-tools #term-eof { font: 11px Consolas, monospace; color: var(--text-dim); }
+#terminal-tools #term-kill:hover, #terminal-tools #btn-term-stop:hover { background: var(--danger-soft); color: var(--red); }
+#term-state { font: 11.5px "Segoe UI", "Microsoft YaHei UI", sans-serif; color: var(--text-dim); }
+#term-state:not(:empty) { margin: 0 7px 0 0; }
+#term-state.running { color: var(--green); }
+#term-state.failed { color: var(--red); }
+.term-selector { position: relative; display: inline-flex; align-items: center; margin: 0 3px; }
+#terminal-tools .term-selector svg { position: absolute; left: 6px; width: 15px; color: var(--accent-2); pointer-events: none; }
+#term-sessions {
+  height: 24px; min-width: 133px; max-width: 180px;
+  font: 12px "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  background: transparent; border: 1px solid transparent;
+  padding: 0 4px 0 26px; border-radius: 4px; color: var(--text); cursor: pointer;
+}
+#term-sessions:hover { background: var(--panel-2); border-color: var(--border); }
+#term-sessions:focus-visible { outline: 1px solid var(--accent); }
+#term-sessions option { background: var(--panel-2); color: var(--text); }
+#panel-term { padding: 7px 4px 4px 13px; overflow: hidden; }
+#terminal-deck { position: relative; flex: 1; min-height: 0; }
+.terminal-view { position: absolute; inset: 0; overflow: hidden; }
+.terminal-view[hidden] { display: none; }
+.terminal-view .xterm { height: 100%; }
+.terminal-view .xterm .xterm-viewport { background: #1a1b1f; overflow-y: auto; }
+.terminal-view .xterm:focus-within { outline: none; }
+.terminal-view .xterm .xterm-screen { user-select: none; }
+#btn-terminal:hover, #btn-terminal.active { color: var(--accent); }
+@media(max-width: 1110px) {
+  #output-panel.show-terminal .op-tab { padding: 0 7px; }
+  #output-panel.show-terminal #output-head { gap: 3px; padding-left: 5px; }
+  #term-sessions { min-width: 116px; max-width: 140px; }
+}

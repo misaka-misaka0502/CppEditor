@@ -649,56 +649,6 @@ body.show-output #output-panel { display: flex; }
 #output-content .err-line { color: var(--red); }
 #output-content .info-line { color: var(--text); }
 
-/* ---------- 终端面板 ---------- */
-#term-output {
-  flex: 1;
-  overflow: auto;
-  padding: 8px 12px;
-  font-family: Consolas, "Courier New", monospace;
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: var(--text);
-  white-space: pre-wrap;
-  word-break: break-all;
-  background: #141519;
-}
-#term-output .cmd-line { color: var(--accent-2); }
-#term-output .term-in { color: var(--orange); }
-#term-output .term-err { color: var(--red); }
-#term-output .term-exit { color: var(--text-dim); }
-
-#term-input-row {
-  height: 32px;
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 10px;
-  background: #17181d;
-  border-top: 1px solid var(--border);
-}
-#term-prompt { color: var(--green); font-family: Consolas, monospace; font-size: 13px; }
-#term-input {
-  flex: 1;
-  background: transparent;
-  border: none;
-  outline: none;
-  color: var(--text);
-  font-family: Consolas, "Courier New", monospace;
-  font-size: 12.5px;
-}
-#term-input::placeholder { color: #565b66; }
-#term-input:disabled { cursor: default; }
-#term-state {
-  flex: none;
-  font-size: 11px;
-  color: var(--text-dim);
-  font-family: Consolas, monospace;
-}
-#term-state.running { color: var(--green); }
-#btn-term-stop:disabled { opacity: .4; cursor: default; }
-#btn-term-stop:not(:disabled):hover { background: var(--danger-soft); color: var(--red); }
-
 /* ---------- 问题面板（实时语法检查） ---------- */
 #problems-head {
   flex: none;

@@ -95,7 +95,7 @@ const state = {
   }
 };
 
-const term = { running: false };
+let term;
 
 const LINT_DEBOUNCE_MS = 800;
 const MAX_LINT_SIZE = 1500000;
@@ -1733,20 +1733,22 @@ function openMoreMenu() {
 }
 
 // ---------- 编译运行 ----------
-function setOutputVisible(visible) {
+function setOutputVisible(visible, ensure = true) {
   state.outputVisible = visible;
   document.body.classList.toggle('show-output', visible);
+  term?.update(ensure);
+  if (!visible && $('panel-term').classList.contains('active')) state.editor?.focus();
   setTimeout(() => state.editor && state.editor.layout(), 200);
 }
 
-function switchPanelTab(name) {
+function switchPanelTab(name, ensure = true) {
   document.querySelectorAll('.op-tab').forEach((t) => {
     t.classList.toggle('active', t.dataset.panel === name);
   });
   document.querySelectorAll('.op-pane').forEach((p) => {
     p.classList.toggle('active', p.id === 'panel-' + name);
   });
-  if (name === 'term') setTimeout(() => $('term-input').focus(), 60);
+  term?.update(ensure);
 }
 
 function appendOutput(text, cls) {
@@ -1770,50 +1772,8 @@ function clearOutput() {
 }
 
 // ---------- 集成终端 ----------
-function appendTerm(text, cls) {
-  const el = $('term-output');
-  const div = document.createElement('div');
-  if (cls) div.className = cls;
-  div.textContent = text;
-  el.appendChild(div);
-  el.scrollTop = el.scrollHeight;
-}
-
-function clearTerm() {
-  $('term-output').innerHTML = '';
-}
-
-function setTermRunning(running) {
-  term.running = running;
-  $('term-state').textContent = running ? '● 运行中' : '';
-  $('term-state').classList.toggle('running', running);
-  $('term-input').disabled = !running;
-  $('btn-term-stop').disabled = !running;
-  if (running) $('term-input').focus();
-}
-
-async function sendTermInput() {
-  const input = $('term-input');
-  const text = input.value;
-  input.value = '';
-  if (!text || !term.running) return;
-  appendTerm('❯ ' + text + '\n', 'term-in');
-  const res = await window.editorAPI.sendStdin(text + '\n');
-  if (!res || !res.ok) appendTerm('[无法发送输入：程序已结束]', 'term-err');
-}
-
 async function runInPanel(exePath, cwd) {
-  switchPanelTab('term');
-  clearTerm();
-  appendTerm('$ ' + exePath + '\n', 'cmd-line');
-  const res = await window.editorAPI.startProcess(exePath, cwd);
-  if (res && res.ok) {
-    setTermRunning(true);
-  } else {
-    appendTerm('[启动失败：' + (res && res.error ? res.error : '未知错误') + ']', 'term-err');
-    setTermRunning(false);
-  }
-  return res;
+  return term.run(exePath, cwd);
 }
 
 async function refreshRunMode() {
@@ -4254,6 +4214,8 @@ async function buildActive({ run = false } = {}) {
     return;
   }
   if (!(await ensureCompiler())) return;
+  if (run && term.running) { toast('请先停止当前程序','error'); return; }
+  switchPanelTab('build');
   if (tab.dirty) {
     const saved = await saveTab(tab);
     if (!saved) return;
@@ -4284,7 +4246,7 @@ async function buildActive({ run = false } = {}) {
           appendOutput('启动程序失败：' + (launched && launched.message ? launched.message : launched.error), 'err-line');
         }
       } else {
-        appendOutput('程序将在终端面板中运行（可在“运行”菜单切换为独立控制台）。', 'info-line');
+        appendOutput('程序将在 PowerShell 终端运行（可在“运行”菜单切换为独立控制台）。', 'info-line');
         await runInPanel(res.exePath, pathDir(tab.path));
       }
     } else {
@@ -4387,6 +4349,12 @@ function runCommand(cmd, arg) {
     case 'build':
       buildActive();
       break;
+    case 'toggle-terminal':
+      term.toggle();
+      break;
+    case 'new-terminal':
+      term.open();
+      break;
     case 'toggle-output':
       setOutputVisible(!state.outputVisible);
       break;
@@ -4416,7 +4384,7 @@ function runCommand(cmd, arg) {
     case 'set-run-mode':
       state.runMode = arg === 'console' ? 'console' : 'panel';
       updateMoreMenuRadios();
-      toast(state.runMode === 'console' ? '运行位置：独立控制台窗口' : '运行位置：集成面板', 'ok');
+      toast(state.runMode === 'console' ? '运行位置：独立控制台窗口' : '运行位置：PowerShell 终端', 'ok');
       break;
     case 'close-tab':
       if (state.activeKey) closeTab(state.activeKey);
@@ -4470,6 +4438,23 @@ function wireDragDrop() {
 // ---------- 初始化 ----------
 // 基础 UI 在 Monaco 加载完成前就绑定，冷启动时窗口立即可点、有反馈
 function wireUi() {
+  term = new window.TerminalPanel({
+    show(ensure = true) {
+      setOutputVisible(true,false);
+      switchPanelTab('term',ensure);
+    },
+    hide: () => setOutputVisible(false),
+    layout: () => state.editor?.layout(),
+    cwd: () => state.folderRoot || (activeTab()?.path ? pathDir(activeTab().path) : null),
+    stopDebug: stopDebugging,
+    error: message => toast(message,'error'),
+  });
+  window.__terminalText = () => term.dump();
+  window.__terminalInput = data => {
+    if (!term.current) return false;
+    term.current.term.input(data,true);
+    return true;
+  };
   if (!state.editor) showLoadingOverlay();
   $('btn-new').addEventListener('click', () => runCommand('new'));
   $('btn-open').addEventListener('click', () => runCommand('open-file'));
@@ -4552,12 +4537,10 @@ function wireUi() {
   });
   $('btn-op-clear').addEventListener('click', () => {
     const tab = document.querySelector('.op-tab.active');
-    if (tab && tab.dataset.panel === 'term') clearTerm();
+    if (tab && tab.dataset.panel === 'term') term.clear();
     else clearOutput();
   });
   $('btn-op-close').addEventListener('click', () => setOutputVisible(false));
-  $('btn-term-stop').disabled = true;
-  $('btn-term-stop').addEventListener('click', () => window.editorAPI.stopProcess());
   $('btn-tests-run').addEventListener('click', () => runAllTests());
   $('btn-tests-stop').addEventListener('click', () => {
     state.tests.abort = true;
@@ -4616,23 +4599,7 @@ function wireUi() {
     t.addEventListener('click', () => switchPanelTab(t.dataset.panel));
   });
 
-  $('term-input').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      sendTermInput();
-    } else if (e.ctrlKey && (e.key === 'c' || e.key === 'C')) {
-      e.preventDefault();
-      window.editorAPI.stopProcess();
-    }
-  });
-
   window.editorAPI.onCommand((cmd, arg) => runCommand(cmd, arg));
-  window.editorAPI.onRunOutput((text) => appendTerm(text));
-  window.editorAPI.onRunExit((code) => {
-    setTermRunning(false);
-    appendTerm('', '');
-    appendTerm('[进程已退出' + (code >= 0 ? '，退出码 ' + code : '') + ']', 'term-exit');
-  });
   window.editorAPI.onCompanionProblem((data) => handleCompanionProblem(data));
   window.editorAPI.onDebugEvent((event) => handleDebugEvent(event));
   window.editorAPI.onDebugOutput((entry) => {

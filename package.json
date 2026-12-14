@@ -5,12 +5,19 @@
   "description": "面向 C++ 的现代代码编辑器（Electron + Monaco）",
   "main": "main.js",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "test:terminal": "node tests/run-terminal.js",
+    "test": "node tests/run-terminal.js"
   },
   "author": "",
   "license": "MIT",
   "devDependencies": {
     "electron": "^43.2.0",
     "monaco-editor": "^0.56.0"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "node-pty": "1.1.0"
   }
 }

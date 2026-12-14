@@ -1,10 +1,11 @@
 @echo off
 setlocal
+set "ELECTRON_RUN_AS_NODE="
 cd /d "%~dp0"
 
 set "ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/"
 
-if exist "node_modules\electron\dist\electron.exe" goto :start
+if exist "node_modules\electron\dist\electron.exe" if exist "node_modules\node-pty\lib\index.js" if exist "node_modules\@xterm\xterm\lib\xterm.js" if exist "node_modules\@xterm\addon-fit\lib\addon-fit.js" goto :start
 
 echo [CppEditor] Dependencies not found. Installing, please wait...
 call npm.cmd install
@@ -29,7 +30,7 @@ if not exist "node_modules\electron\dist\electron.exe" (
 :start
 cd /d "%~dp0"
 set "APP_DIR=%CD%"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%APP_DIR%\node_modules\electron\dist\electron.exe' -ArgumentList '.' -WorkingDirectory '%APP_DIR%'"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath (Join-Path $env:APP_DIR 'node_modules\electron\dist\electron.exe') -ArgumentList '.' -WorkingDirectory $env:APP_DIR"
 if errorlevel 1 goto :direct
 endlocal
 exit /b 0
