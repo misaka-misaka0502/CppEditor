@@ -7,7 +7,8 @@
   "scripts": {
     "start": "electron .",
     "test:terminal": "node tests/run-terminal.js",
-    "test": "node tests/run-terminal.js"
+    "test:cf": "node tests/codeforces.js",
+    "test": "node tests/codeforces.js && node tests/run-terminal.js"
   },
   "author": "",
   "license": "MIT",

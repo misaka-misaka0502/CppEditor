@@ -44,7 +44,7 @@
 - **companion 监听**：启动时绑定 competitive-companion 全部默认端口：1327/4244/6174/10042/10043/10045/27121；POST JSON（name/url/group/timeLimit/memoryLimit/tests）→ `companion:problem` 事件 → 渲染层导入。
 - **调试协议**：主进程以 MI2 启动当前编译器同目录的 `gdb.exe`，专用调试编译固定为 `-O0 -g3 -fno-omit-frame-pointer`；GDB Python 符号行信息用于过滤尚未开始生命周期的局部变量，libstdc++ pretty-printer + var-object 用于展开 STL 容器。
 - **持久化**（`%APPDATA%\CppEditor\`）：
-  - `cppeditor-settings.json`：`codeforces`（jsessionid/workspace/problems 绑定表）、`compile`（编译选项）、`runMode`、`background`（原生背景）
+  - `cppeditor-settings.json`：`codeforces`（session 或 browserHandle、workspace、problems 绑定表）、`compile`（编译选项）、`runMode`、`background`（原生背景）
   - `test-cases.json`：按**文件绝对路径**键存 `{ cases:[{name,input,expected}], problem:{name,group,url,timeLimitMs,memoryLimit} }`
   - `runner-helper.exe`：评测器缓存
   - `clangd/compile-db/compile_commands.json`：按当前已打开文档与 g++ 设置生成的内部 clangd 编译数据库
@@ -107,9 +107,9 @@
 - 时限/内存限制自动写入测试面板
 
 ### Codeforces 一键提交（F8）
-- 需要 JSESSIONID（设置弹窗，F12→Application→Cookies 获取；兼容旧格式自动提取）
-- `codeforces-browser.js` 使用 `persist:cppeditor-codeforces` Chromium 会话，写入 JSESSIONID 后加载并提交 Codeforces 原生表单；浏览器 TLS / JS / CSRF / ftaa / bfaa 均由网站正常处理，避免 Node `fetch` 被 Cloudflare 挑战
-- Cloudflare 验证结果持久保存；通常隐藏运行，只有验证无法自动完成时才临时显示验证窗口，完成后自动隐藏并继续
+- `codeforces-account.js` 支持官网窗口登录和本机加密保存的 JSESSIONID，兼容旧版配置。渲染进程只读取登录配置状态。
+- `codeforces-browser.js` 在独立的 Chromium 会话中打开官网提交页，遇到安全验证后提示用户在窗口中完成。
+- `codeforces-form.js` 选题后等待官网按钮启用，写入并核对 Ace 和表单源码，只点一次。「检查提交页」在写入前结束。运行 `npm run test:cf` 可用本地模拟页面回归测试。
 - 支持普通 contest、gym 与 group contest 路径；语言按当前编译标准匹配 GNU G++17/20/23
 - 点击提交前通过 Chromium DevTools Network 监听真实 POST 与 HTTP 响应；页面同址返回时先识别明确表单错误，无错误且服务端已响应则直接进入提交记录确认，不再依赖页面跳转或等待 90 秒超时
 - 提交后通过公开 `contest.status` API 按 contestId + problem.index + 时间定位提交，取得 submissionId 后固定跟踪；UI 实时显示 IN_QUEUE / TESTING / 最终 verdict、测试点、耗时和内存
@@ -163,7 +163,7 @@
 | `--bind-test` + `--bind-ws` | companion 绑定（CF/洛谷/POJ/HDU/牛客/AtCoder/QOJ/杭电新版 创建/复用/重开） |
 | `--tree-test` + `--tree-folder` | 文件树渲染/展开/视图切换（含布局坐标断言） |
 | `--treeops-test` + `--treeops-ws` | 新建/重命名/删除 |
-| `--cf-test` | CF 设置存取/登录检测/错误路径/题目识别 |
+| `--cf-test` | CF 设置存取/登录检测/表单预检（不提交源码）/题目识别 |
 | `--flags-test` + `--flags-test-file` | 编译参数组装、PCH 无关、弹窗 UI |
 | `--companion-test` | 外部 POST → 导入链路（需外部 POST 到 10045） |
 | `--companion-ui-test` | 多 OJ 导入 UI 行为 |

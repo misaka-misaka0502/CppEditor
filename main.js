@@ -935,14 +935,8 @@ function writeTestsFile(data) {
 }
 
 // ---------- Codeforces 一键提交 ----------
-function getCfSettings() {
-  const s = readSettings().codeforces || {};
-  let jsessionid = s.jsessionid || '';
-  const extracted = cfUtils.extractJsessionid(jsessionid);
-  if (extracted) jsessionid = extracted;
-  if (!jsessionid) jsessionid = cfUtils.extractJsessionid(s.cookies || '');
-  return { jsessionid };
-}
+const {createCodeforcesAccount} = require('./codeforces-account');
+const cfAccount = createCodeforcesAccount(readSettings,writeSettings,getCfBrowserClient);
 
 function getCfBindings() {
   const s = readSettings().codeforces || {};
@@ -1057,18 +1051,19 @@ function getCfBrowserClient() {
 }
 
 async function cfTestLogin() {
-  const settings = getCfSettings();
-  if (!settings.jsessionid) return { ok: false, error: '尚未填写 JSESSIONID' };
+  const settings = cfAccount.get();
+  if (!settings.jsessionid && !settings.browserHandle)
+    return {ok:false,loginRequired:true,error:settings.error || '请先登录 Codeforces。'};
   return getCfBrowserClient().testLogin(settings.jsessionid);
 }
 
 async function cfSubmit({ contestId, index, code, stdHint, routePrefix, dryRun = false }) {
-  const settings = getCfSettings();
-  if (!settings.jsessionid) {
-    return { ok: false, error: '未配置 JSESSIONID（齿轮菜单 → Codeforces 提交设置…）' };
-  }
+  const settings = cfAccount.get();
+  if (!settings.jsessionid && !settings.browserHandle)
+    return {ok:false,loginRequired:true,error:settings.error || '请先登录 Codeforces。'};
   return getCfBrowserClient().submit({
     jsessionid: settings.jsessionid,
+    expectedHandle: settings.browserHandle,
     contestId,
     index,
     code,
@@ -1081,7 +1076,7 @@ async function cfSubmit({ contestId, index, code, stdHint, routePrefix, dryRun =
 async function cfPollVerdict({ contestId, index, handle, afterSeconds, submissionId }) {
   if (!contestId || !handle) return { ok: false, error: '缺少评测查询信息' };
   try {
-    const settings = getCfSettings();
+    const settings = cfAccount.get();
     const url = CF_BASE + '/api/contest.status?contestId=' + encodeURIComponent(contestId) +
       '&handle=' + encodeURIComponent(handle) + '&from=1&count=50';
     const data = await getCfBrowserClient().fetchJson(settings.jsessionid, url);
@@ -2049,19 +2044,9 @@ function registerIpc() {
     return { ok: true };
   });
 
-  ipcMain.handle('cf:getSettings', () => getCfSettings());
-
-  ipcMain.handle('cf:saveSettings', (_e, { jsessionid }) => {
-    const current = readSettings();
-    const codeforces = current.codeforces || {};
-    const raw = String(jsessionid || '').trim();
-    const normalized = cfUtils.extractJsessionid(raw) || raw;
-    writeSettings({
-      ...current,
-      codeforces: { ...codeforces, jsessionid: normalized }
-    });
-    return { ok: true };
-  });
+  ipcMain.handle('cf:getSettings', () => cfAccount.status());
+  ipcMain.handle('cf:saveSettings', (_e, options) => cfAccount.save(options));
+  ipcMain.handle('cf:login', () => cfAccount.login());
 
   ipcMain.handle('cf:testLogin', () => cfTestLogin());
 
@@ -2254,6 +2239,16 @@ function createWindow(server) {
   });
 
   mainWindow = win;
+  // Monaco binds plain F8 to "Next Problem". Handle it before either Monaco or
+  // the native menu can consume it, without changing Shift+F8 or Alt+F8.
+  win.webContents.on('before-input-event', (event, input) => {
+    if ((input.key !== 'F8' && input.code !== 'F8') ||
+        input.control || input.alt || input.shift || input.meta) return;
+    event.preventDefault();
+    if (input.type === 'keyDown' && !input.isAutoRepeat) {
+      win.webContents.send('app:command', 'cf-submit');
+    }
+  });
   win.webContents.on('did-start-navigation', (_event, details) => {
     if (details.isMainFrame && !details.isSameDocument) terminals.dispose();
   });
@@ -3588,10 +3583,9 @@ if (!gotLock) {
          }
          const cfFile = argValue('cf-test-file');
          const cfWorkspace = cfFile ? path.dirname(cfFile) : app.getPath('temp');
-         const cfTestCookie = argValue('cf-test-cookie') || 'dummy123';
+         const cfTestCookie = argValue('cf-test-cookie');
          const cfTestLoginOnly = process.argv.includes('--cf-test-login-only');
          const cfTestUseSettings = process.argv.includes('--cf-test-use-settings');
-         const cfTestPreflightOnly = process.argv.includes('--cf-test-preflight-only');
          const script =
            '(async () => {' +
            'const out = {};' +
@@ -3601,17 +3595,15 @@ if (!gotLock) {
           'await new Promise(r => setTimeout(r, 300));' +
           "out.modalHasJsessionid = !!document.querySelector('.tc-form-input');" +
           "var ov = document.querySelector('.modal-overlay'); if (ov) ov.remove();" +
-           (cfTestUseSettings ? '' :
+           (cfTestUseSettings || !cfTestCookie ? '' :
              `await window.editorAPI.cfSaveSettings({ jsessionid: ${JSON.stringify(cfTestCookie)} });`) +
            'const s = await window.editorAPI.cfGetSettings();' +
-           (cfTestUseSettings
-             ? 'out.hasSavedJsessionid = !!s.jsessionid;'
-             : 'out.savedJsessionid = s.jsessionid;') +
+           'out.hasSavedJsessionid = s.configured;' +
           'const login = await window.editorAPI.cfTestLogin();' +
           'out.loginOk = login.ok;' +
           'out.loginError = login.error || "";' +
            (cfTestLoginOnly ? '' :
-             'const sub = await window.editorAPI.cfSubmit({ contestId: "2230", index: "A", code: "int main(){}", stdHint: "c++17", dryRun: ' + (cfTestPreflightOnly ? 'true' : 'false') + ' });' +
+             'const sub = await window.editorAPI.cfSubmit({ contestId: "2230", index: "A", stdHint: "c++17", dryRun: true });' +
              'out.submitOk = sub.ok;' +
              'out.submitError = sub.error || "";' +
              'out.submitDryRun = !!sub.dryRun;' +
@@ -3627,7 +3619,7 @@ if (!gotLock) {
            'judge.update({ kind: "ok", text: "Accepted", detailText: "提交 #123 · 61 ms · 256 KB", targetUrl: "https://codeforces.com/contest/2230/my" });' +
            'out.judgeStatus = document.querySelector(".cf-judge-status").textContent.trim();' +
            'out.judgeDetail = document.querySelector(".cf-judge-detail").textContent.trim();' +
-           'out.judgeViewEnabled = !document.querySelector(".cf-judge-dialog .modal-btns button").disabled;' +
+           'out.judgeViewEnabled = !document.querySelector(".cf-judge-dialog .modal-btns button:not([hidden])").disabled;' +
            'out.testingDetail = window.__cfResultDetail({ submissionId: 123, verdict: "TESTING", passedTestCount: 4, timeUsedMs: 15, memoryUsedKB: 128 });' +
            '} catch (err) { out.error = String(err); }' +
            'return out;' +

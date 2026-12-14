@@ -42,6 +42,23 @@ module.exports = async ({win,app,terminals}) => {
   };
   await call('__openFolder',folder);
   await call('__openPath',file);
+
+  // Exercise the actual shortcut with Monaco focused and a fresh, logged-out profile.
+  win.webContents.focus();
+  await call('__editor.focus');
+  assert.ok(await js('document.activeElement.closest(".monaco-editor") !== null'));
+  key('F8', ['shift']);
+  await delay(150);
+  assert.ok(!await js('document.getElementById("cf-close-settings") !== null'));
+  key('F8');
+  await until(() => js('!!document.getElementById("cf-close-settings")'), 'F8 with Monaco focused');
+  await js('document.getElementById("cf-close-settings").dataset.testId="initial"');
+  key('F8');
+  await delay(150);
+  assert.equal(await js('document.getElementById("cf-close-settings")?.dataset.testId'), 'initial');
+  await click('cf-close-settings');
+  await call('__editor.focus');
+  console.log('PASS F8 in Monaco, Shift+F8 preserved and repeated press keeps the dialog');
   key('`',['control']);
   await until(ps,'PowerShell start');
   assert.equal(terminals.sessions.size,1);

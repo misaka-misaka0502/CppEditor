@@ -2,6 +2,8 @@
 
 const { BrowserWindow, session, shell } = require('electron');
 
+const { operateSubmitForm } = require('./codeforces-form');
+
 const DEFAULT_BASE_URL = 'https://codeforces.com';
 const DEFAULT_PARTITION = 'persist:cppeditor-codeforces';
 
@@ -66,18 +68,18 @@ function submissionIdFromUrl(url) {
 }
 
 function collectPageState() {
-  const bodyText = (document.body && document.body.innerText || '').slice(0, 12000);
   const title = document.title || '';
-  const challenge = /Just a moment|Performing security verification|Checking your browser/i.test(title + '\n' + bodyText) ||
-    !!document.querySelector('#challenge-form, .cf-challenge, iframe[title*="challenge" i]');
   const chooser = document.querySelector('.lang-chooser');
+  // Source text or a blog post can contain the same words as the verification page.
+  const challenge = !!document.querySelector('#challenge-form, .cf-challenge, iframe[title*="challenge" i]') ||
+    (!chooser && /Just a moment|Performing security verification|Checking your browser|请稍候|請稍候|正在验证您|正在驗證您/i
+      .test(title + '\n' + (document.body?.innerText || '').slice(0, 2000)));
   const profile = chooser && Array.from(chooser.querySelectorAll('a[href*="/profile/"]'))
     .find((link) => !/\/profile\/(?:register|settings)/i.test(link.href || ''));
   const loggedOut = !!(chooser && chooser.querySelector('a[href*="/enter"], a[href*="/register"]'));
   const form = document.querySelector('form.submit-form, form[action*="/submit"]');
-  const errorNode = document.querySelector(
-    'form .error:not(:empty), .alert-danger:not(:empty), .error__message:not(:empty), .errorMessage:not(:empty)'
-  );
+  const errorNode = [...document.querySelectorAll('form .error, .alert-danger, .error__message, .errorMessage')]
+    .find(node => node.getClientRects().length && node.textContent.trim());
   return {
     url: location.href,
     path: location.pathname,
@@ -89,7 +91,6 @@ function collectPageState() {
     handle: profile ? (profile.textContent || '').trim() : '',
     loggedOut,
     error: errorNode ? (errorNode.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 500) : '',
-    bodyPreview: bodyText.replace(/\s+/g, ' ').trim().slice(0, 500)
   };
 }
 
@@ -114,31 +115,6 @@ function collectSubmitForm() {
   };
 }
 
-function submitNativeForm(data) {
-  const form = document.querySelector('form.submit-form, form[action*="/submit"]');
-  if (!form) return { ok: false, error: '提交表单已失效，请重试' };
-  const setValue = (name, value) => {
-    const field = form.querySelector('[name="' + name + '"]');
-    if (!field) return false;
-    field.value = value;
-    field.dispatchEvent(new Event('input', { bubbles: true }));
-    field.dispatchEvent(new Event('change', { bubbles: true }));
-    return true;
-  };
-  if (!setValue('submittedProblemIndex', data.index)) return { ok: false, error: '提交页没有该题号' };
-  if (!setValue('programTypeId', data.languageId)) return { ok: false, error: '无法设置提交语言' };
-  if (!setValue('source', data.code)) return { ok: false, error: '无法写入源代码' };
-  setValue('sourceFile', '');
-  setValue('tabSize', '4');
-  const button = form.querySelector('input[type="submit"], button[type="submit"]');
-  setTimeout(() => {
-    if (button) button.click();
-    else if (form.requestSubmit) form.requestSubmit();
-    else form.submit();
-  }, 0);
-  return { ok: true };
-}
-
 class CodeforcesBrowserClient {
   constructor(options = {}) {
     this.baseUrl = options.baseUrl || DEFAULT_BASE_URL;
@@ -148,8 +124,7 @@ class CodeforcesBrowserClient {
     this.onStatus = options.onStatus || (() => {});
     this.onDebug = options.onDebug || (() => {});
     this.queue = Promise.resolve();
-    this._pageProbePromise = null;
-    this._pageProbeResult = null;
+    this._lastSessionValue = null;
   }
 
   _emit(stage, message) {
@@ -177,7 +152,7 @@ class CodeforcesBrowserClient {
     const existing = await ses.cookies.get({ name: 'JSESSIONID' });
     for (const cookie of existing) {
       const host = String(cookie.domain || 'codeforces.com').replace(/^\./, '');
-      if (!host.endsWith('codeforces.com')) continue;
+      if (host !== 'codeforces.com' && !host.endsWith('.codeforces.com')) continue;
       const scheme = cookie.secure === false ? 'http://' : 'https://';
       await ses.cookies.remove(scheme + host + (cookie.path || '/'), 'JSESSIONID');
     }
@@ -193,13 +168,17 @@ class CodeforcesBrowserClient {
   }
 
   async _prepareSession(jsessionid) {
+    if (jsessionid === null) return this._getSession(); // Native website login in this partition.
     if (!isPlausibleJsessionid(jsessionid)) {
       throw new Error('JSESSIONID 格式不正确，请重新复制完整的 Cookie 值');
     }
     const ses = this._getSession();
     const current = await ses.cookies.get({ url: this.baseUrl, name: 'JSESSIONID' });
-    if (current.some((cookie) => cookie.value === String(jsessionid).trim())) return ses;
-    await this._installJsessionid(ses, jsessionid);
+    // A successful sign-in may rotate the session. Never replace it during verdict polling.
+    if (current.length && this._lastSessionValue === jsessionid) return ses;
+    if (!current.some(cookie => cookie.value === String(jsessionid).trim()))
+      await this._installJsessionid(ses, jsessionid);
+    this._lastSessionValue = jsessionid;
     return ses;
   }
 
@@ -220,16 +199,17 @@ class CodeforcesBrowserClient {
         nodeIntegration: false,
         contextIsolation: true,
         sandbox: true,
+        backgroundThrottling: false,
         spellcheck: false
       }
     });
     win.setMenu(null);
     win.__cfDomReady = false;
+    win.__cfNavigation = 0;
     win.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
       if (isMainFrame && !isInPlace) {
         win.__cfDomReady = false;
-        this._pageProbePromise = null;
-        this._pageProbeResult = null;
+        win.__cfNavigation++;
       }
     });
     win.webContents.on('dom-ready', () => {
@@ -269,7 +249,7 @@ class CodeforcesBrowserClient {
       path: '',
       title: win.webContents.getTitle(),
       ready: false,
-      challenge: /Just a moment|Performing security verification|Checking your browser/i.test(win.webContents.getTitle() || '') ||
+      challenge: /Just a moment|Performing security verification|Checking your browser|请稍候|請稍候|正在验证您|正在驗證您/i.test(win.webContents.getTitle() || '') ||
         /\/cdn-cgi\/challenge-platform\//i.test(win.webContents.getURL() || ''),
       loading: win.webContents.isLoadingMainFrame()
     };
@@ -278,34 +258,30 @@ class CodeforcesBrowserClient {
     } catch {
       /* 首次导航前可能还是空 URL。 */
     }
-    const hasDocument = !!fallback.url && !!fallback.title;
-    if (fallback.challenge || (!win.__cfDomReady && !hasDocument)) return fallback;
-    if (this._pageProbePromise) return this._pageProbeResult || fallback;
-    const probe = this._evaluate(win, '(' + collectPageState.toString() + ')()');
-    this._pageProbePromise = Promise.race([
-      probe,
-      sleep(2000).then(() => ({ ...fallback, probeTimedOut: true }))
-    ]).then((result) => {
-      this._pageProbeResult = result;
-      return result;
-    }).catch((err) => {
-      this._pageProbeResult = { ...fallback, transientError: err.message || String(err) };
-      return this._pageProbeResult;
-    }).finally(() => {
-      this._pageProbePromise = null;
-    });
-    return this._pageProbeResult || fallback;
+    if (fallback.challenge || !win.__cfDomReady) return fallback;
+    if (new URL(fallback.url || 'about:blank').origin !== this.baseUrl)
+      return {...fallback, foreignPage:true};
+    const navigation = win.__cfNavigation;
+    try {
+      const result = await Promise.race([
+        this._evaluate(win,'(' + collectPageState.toString() + ')()'),
+        sleep(2000).then(() => ({...fallback,probeTimedOut:true}))
+      ]);
+      if (win.isDestroyed()) return {closed:true};
+      return navigation === win.__cfNavigation ? (result || fallback) : {...fallback,ready:false};
+    } catch (err) {
+      return {...fallback,transientError:err.message};
+    }
   }
 
   async _loadAndWait(win, url, options = {}) {
     const expectSubmitForm = !!options.expectSubmitForm;
     const expectLoginState = !!options.expectLoginState;
     const startedAt = Date.now();
-    const autoWaitMs = options.autoWaitMs || 8000;
+    const autoWaitMs = options.autoWaitMs ?? 1800;
     const timeoutMs = options.timeoutMs || 180000;
     let verificationShown = false;
     let loadError = null;
-    this._pageProbeResult = null;
 
     this._emit('opening', options.openingMessage || '正在连接 Codeforces…');
     // 不等待 loadURL 承诺结束：Cloudflare 的连续跳转可能让它长时间不 resolve，
@@ -334,11 +310,14 @@ class CodeforcesBrowserClient {
         continue;
       }
 
+      if (loadError && !win.webContents.isLoadingMainFrame() && !state.ready) throw loadError;
+      if (state.foreignPage) throw Error('Codeforces 跳转到了其他网站，已停止操作。');
+      if (!state.ready) { await sleep(200); continue; }
       if (expectLoginState && (state.handle || state.loggedOut || /\/enter(?:\/|$)/i.test(state.path || ''))) {
         if (verificationShown && win.isVisible()) win.hide();
         return state;
       }
-      if (expectSubmitForm && (state.hasSubmitForm || /\/enter(?:\/|$)/i.test(state.path || ''))) {
+      if (expectSubmitForm && (state.hasSubmitForm || state.loggedOut || /\/enter(?:\/|$)/i.test(state.path || ''))) {
         if (verificationShown && win.isVisible()) win.hide();
         return state;
       }
@@ -368,6 +347,50 @@ class CodeforcesBrowserClient {
     }
   }
 
+  async clearLogin() {
+    return this._exclusive(async () => {
+      this._lastSessionValue = null;
+      await this._getSession().clearStorageData({storages:['cookies']});
+    });
+  }
+
+  async login() {
+    return this._exclusive(async () => {
+      try {
+        return await this._withWindow(null, async (win,ses) => {
+          let failed = false;
+          this._emit('login','请在官网窗口中完成登录，关闭窗口可取消。');
+          win.loadURL(this.baseUrl + '/enter').catch(error => {
+            if (!/ERR_ABORTED/.test(error.message)) failed = true;
+          });
+          win.show();
+          win.focus();
+          const start = Date.now();
+          while (Date.now() - start < 300000) {
+            if (win.isDestroyed()) return {ok:false,error:'已取消登录。'};
+            if (failed) return {ok:false,error:'无法加载 Codeforces 登录页，请检查网络。'};
+            const url = new URL(win.webContents.getURL() || 'about:blank');
+            // Leave sign-in and any manual verification entirely to the user and the website.
+            if (url.origin === this.baseUrl && win.__cfDomReady && !/^\/enter\/?$/.test(url.pathname)) {
+              const check = win.webContents.executeJavaScript(
+                'location.origin === ' + JSON.stringify(this.baseUrl) +
+                ' && document.querySelector(\'.lang-chooser a[href*="/profile/"]\')?.textContent.trim()'
+              ).catch(() => '');
+              const handle = await Promise.race([check,sleep(1500).then(() => '')]);
+              if (handle && !win.isDestroyed()) {
+                await ses.cookies.flushStore();
+                this._lastSessionValue = null;
+                return {ok:true,handle};
+              }
+            }
+            await sleep(500);
+          }
+          return {ok:false,error:'登录等待超时，请重新打开官网窗口。'};
+        });
+      } catch { return {ok:false,error:'未能完成官网登录，请重试。'}; }
+    });
+  }
+
   async testLogin(jsessionid) {
     return this._exclusive(async () => {
       try {
@@ -378,7 +401,7 @@ class CodeforcesBrowserClient {
             timeoutMs: 60000
           });
           if (state.handle) return { ok: true, handle: state.handle };
-          return { ok: false, error: '未检测到登录状态，JSESSIONID 可能已经失效' };
+          return {ok:false,loginRequired:true,error:state.loggedOut ? '官网显示未登录，请点击「打开官网登录」。' : '未能确认登录状态，请打开官网登录。'};
         });
       } catch (err) {
         return { ok: false, error: err.message || String(err) };
@@ -390,9 +413,34 @@ class CodeforcesBrowserClient {
     return this._evaluate(win, '(' + collectSubmitForm.toString() + ')()');
   }
 
+  async _formStep(win, payload) {
+    const expression = '(' + operateSubmitForm.toString() + ')(' +
+      JSON.stringify({...payload,origin:this.baseUrl}) + ')';
+    return this._evaluate(win,expression,payload.step === 'click');
+  }
+
+  async _waitForFormStep(win, payload) {
+    const start = Date.now();
+    let reason = '';
+    while (Date.now() - start < 25000) {
+      if (win.isDestroyed()) return {ok:false,error:'提交窗口已关闭，未发送代码。'};
+      const result = await this._formStep(win,payload);
+      if (!result.waiting) return result;
+      if (reason !== result.reason) {
+        reason = result.reason;
+        this._emit('preparing',reason + '…');
+      }
+      await sleep(200);
+    }
+    return {ok:false,error:(reason || '等待官网响应') + '超时，未发送代码。请在官网检查该题是否允许提交。'};
+  }
+
   async _triggerSubmit(win, payload) {
-    const expression = '(' + submitNativeForm.toString() + ')(' + JSON.stringify(payload) + ')';
-    return this._evaluate(win, expression, true);
+    const fill = await this._waitForFormStep(win,{...payload,step:'fill'});
+    if (!fill.ok) return fill;
+    // Let the editor and the site's change handlers settle before the final comparison.
+    await sleep(160);
+    return this._waitForFormStep(win,{...payload,step:'click'});
   }
 
   async _watchSubmitRequest(win, submitPath) {
@@ -477,7 +525,6 @@ class CodeforcesBrowserClient {
   async _waitForSubmitResult(win, submitPath, previousTimeOrigin, requestWatcher) {
     const startedAt = Date.now();
     let verificationShown = false;
-    this._pageProbeResult = null;
     while (Date.now() - startedAt < 90000) {
       if (win.isDestroyed()) throw new Error('Codeforces 验证窗口已关闭');
       const state = await this._pageState(win);
@@ -509,15 +556,18 @@ class CodeforcesBrowserClient {
         continue;
       }
       const path = state.path || '';
-      if (state.ready && path !== submitPath && !/\/submit\/?$/i.test(path)) {
+      if (state.foreignPage) return {ok:false,error:'提交后网页跳转到其他网站，请在官网核对提交记录。'};
+      if (state.ready && state.loggedOut) return {ok:false,loginRequired:true,error:'官网会话已退出，请检查提交记录后重新登录。'};
+      if (state.ready && (request.sent || request.supported === false) && path !== submitPath && !/\/submit\/?$/i.test(path)) {
         if (/\/enter(?:\/|$)/i.test(path)) {
-          return { ok: false, error: '登录状态已失效，请更新 JSESSIONID' };
+          return {ok:false,loginRequired:true,error:'登录已失效，请检查提交记录并重新登录。'};
         }
         if (verificationShown && win.isVisible()) win.hide();
         return {
           ok: true,
           redirect: state.url,
           submissionId: submissionIdFromUrl(state.url),
+          confirmationPending: !submissionIdFromUrl(state.url),
           requestStatus: Number(request.statusCode || 0) || null,
           serverTimeSeconds: Number(request.serverTimeSeconds || 0)
         };
@@ -561,7 +611,7 @@ class CodeforcesBrowserClient {
           ok: false,
           error: documentChanged
             ? 'Codeforces 返回了提交页，但没有检测到提交请求，请检查页面提示后重试'
-            : '提交按钮没有发出请求，Codeforces 页面可能已经发生变化'
+            : '官网没有发出提交请求。请检查比赛状态和官网提示，程序未自动重试。'
         };
       }
       await sleep(300);
@@ -569,10 +619,10 @@ class CodeforcesBrowserClient {
     return { ok: false, error: '提交后长时间没有收到 Codeforces 响应，请到提交记录确认' };
   }
 
-  async submit({ jsessionid, contestId, index, code, stdHint, routePrefix, dryRun = false }) {
+  async submit({ jsessionid, contestId, index, code, stdHint, routePrefix, expectedHandle, dryRun = false }) {
     return this._exclusive(async () => {
       if (!contestId || !index) return { ok: false, error: '无法确定题目编号' };
-      if (!String(code || '').trim()) return { ok: false, error: '源代码为空' };
+      if (!dryRun && !String(code || '').trim()) return { ok: false, error: '源代码为空' };
       const safeContestId = String(contestId).trim();
       if (!/^\d+$/.test(safeContestId)) return { ok: false, error: 'Contest ID 必须是数字' };
       const safeIndex = String(index).trim().toUpperCase();
@@ -589,9 +639,14 @@ class CodeforcesBrowserClient {
             expectSubmitForm: true,
             openingMessage: '正在打开 Codeforces 提交页…'
           });
-          if (/\/enter(?:\/|$)/i.test(state.path || '') || !state.handle) {
-            return { ok: false, error: '未检测到登录状态，JSESSIONID 可能已经失效' };
+          if (state.loggedOut || /\/enter(?:\/|$)/i.test(state.path || '')) {
+            return {ok:false,loginRequired:true,error:'当前 Codeforces 会话已退出，请在提交设置里重新登录。'};
           }
+          if (!state.handle) {
+            return {ok:false,loginRequired:true,error:'无法确认当前 Codeforces 账号，请在提交设置里测试登录。'};
+          }
+          if (expectedHandle && expectedHandle.toLowerCase() !== state.handle.toLowerCase())
+            return {ok:false,loginRequired:true,error:'当前官网账号已变更，请重新确认登录账号。'};
           if (!state.hasSubmitForm) {
             return { ok: false, error: state.error || '无法打开提交表单，请确认比赛允许提交' };
           }
@@ -603,10 +658,18 @@ class CodeforcesBrowserClient {
           }
           const language = pickLanguageOption(form.languages, stdHint);
           if (!language) return { ok: false, error: '提交页没有可用的 C++ 语言' };
+          const target = {path:submitPath,timeOrigin:state.timeOrigin,index:safeIndex,languageId:language.id};
+          this._emit('preparing','正在确认 ' + safeContestId + safeIndex + ' 的可提交状态…');
+          const selected = await this._waitForFormStep(win,{...target,step:'select'});
+          if (!selected.ok) return selected;
+          const ready = await this._waitForFormStep(win,{...target,step:'ready'});
+          if (!ready.ok) return ready;
           if (dryRun) {
             return {
               ok: true,
               dryRun: true,
+              buttonEnabled:ready.enabled,
+              usesAce:ready.ace,
               handle: state.handle || form.handle,
               language: language.text,
               contestId: safeContestId,
@@ -620,8 +683,7 @@ class CodeforcesBrowserClient {
           const requestWatcher = await this._watchSubmitRequest(win, submitPath);
           try {
             const triggered = await this._triggerSubmit(win, {
-              index: safeIndex,
-              languageId: language.id,
+              ...target,
               code: String(code)
             });
             if (!triggered.ok) return triggered;
@@ -671,7 +733,7 @@ class CodeforcesBrowserClient {
       try {
         data = JSON.parse(text);
       } catch {
-        throw new Error(/Just a moment|cf-chl/i.test(text)
+        throw new Error(/Just a moment|cf-chl|请稍候|請稍候/i.test(text)
           ? 'Codeforces API 暂时要求安全验证'
           : 'Codeforces API 返回了无法识别的内容');
       }

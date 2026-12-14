@@ -77,6 +77,7 @@ contextBridge.exposeInMainWorld('editorAPI', {
   onCompanionProblem: (cb) => ipcRenderer.on('companion:problem', (_event, data) => cb(data)),
   cfGetSettings: () => ipcRenderer.invoke('cf:getSettings'),
   cfSaveSettings: (data) => ipcRenderer.invoke('cf:saveSettings', data),
+  cfLogin: () => ipcRenderer.invoke('cf:login'),
   cfTestLogin: () => ipcRenderer.invoke('cf:testLogin'),
   cfSubmit: (opts) => ipcRenderer.invoke('cf:submit', opts),
   cfPollVerdict: (opts) => ipcRenderer.invoke('cf:pollVerdict', opts),

@@ -40,7 +40,7 @@ const state = {
   runMode: 'panel',
   sanitizerAvailable: null,
   autoSaving: false,
-  cf: { settings: null, workspace: '', bindings: new Map(), submitting: false, tracker: null },
+  cf: { workspace: '', bindings: new Map(), submitting: false, tracker: null },
   sidebarView: 'explorer',
   lint: { timer: null, seq: 0, lastChecked: new Map() },
   tests: {
@@ -3794,6 +3794,25 @@ function showCfSubmitModal({ problem, codeLength, stdHint }) {
       overlay.remove();
       resolve(true);
     });
+    const check = document.createElement('button');
+    check.id = 'cf-preflight';
+    check.textContent = '检查提交页';
+    check.title = '只检查登录、题号、语言和提交按钮，不发送代码';
+    check.addEventListener('click', async () => {
+      check.disabled = ok.disabled = true;
+      warn.textContent = '正在检查官网提交页，不会发送代码…';
+      try {
+        const res = await window.editorAPI.cfSubmit({ ...problem, stdHint, dryRun: true });
+        warn.textContent = res.ok
+          ? '检查通过 · ' + res.handle + ' · ' + res.language + ' · 提交按钮可用，未发送代码。'
+          : (res.error || '检查未通过。');
+      } catch (err) {
+        warn.textContent = err.message || '检查提交页失败。';
+      } finally {
+        check.disabled = ok.disabled = false;
+      }
+    });
+    btns.appendChild(check);
     btns.appendChild(cancel);
     btns.appendChild(ok);
     dialog.appendChild(h);
@@ -3828,61 +3847,97 @@ function openCfSettingsModal() {
       l.textContent = t;
       return l;
     };
-    const jsInput = document.createElement('input');
-    jsInput.className = 'tc-form-input';
-    jsInput.placeholder = '粘贴 JSESSIONID 的值';
+    const api = window.editorAPI;
     const note = document.createElement('div');
     note.className = 'cs-note';
-    note.textContent =
-      '获取方法：浏览器登录 codeforces.com → 按 F12 打开开发者工具 → Application → Cookies → https://codeforces.com → 复制 JSESSIONID 的值。\n' +
-      '应用使用独立的持久浏览器会话提交；若 Codeforces 首次要求安全验证，只需在弹出的窗口中完成一次。\n' +
-      '⚠ JSESSIONID 仅在本机保存，请勿在他人设备使用；失效后重新登录浏览器并更新即可。';
-    note.style.whiteSpace = 'pre-line';
-    const testBtn = document.createElement('button');
-    testBtn.className = 'cs-test-btn';
-    testBtn.textContent = '测试登录状态';
-    const testResult = document.createElement('div');
-    testResult.className = 'cs-test-result';
+    note.textContent = '可直接在官网窗口登录。已有登录信息时，点「测试登录状态」即可。';
+    const makeButton = (label, id) => {
+      const button = document.createElement('button');
+      button.textContent = label;
+      button.id = id;
+      return button;
+    };
+    const actions = document.createElement('div');
+    actions.className = 'modal-btns';
+    const login = makeButton('打开官网登录', 'cf-login');
+    login.className = 'primary';
+    const test = makeButton('测试登录状态', 'cf-test-login');
+    const clear = makeButton('清除本机登录', 'cf-clear-login');
+    actions.append(login, test, clear);
+    const result = document.createElement('div');
+    result.className = 'cs-test-result';
+    result.setAttribute('role', 'status');
+    const jsInput = document.createElement('input');
+    jsInput.type = 'password';
+    jsInput.autocomplete = 'off';
+    jsInput.className = 'tc-form-input';
+    jsInput.placeholder = '可选，粘贴新的 JSESSIONID，留空保留原登录';
+    const save = makeButton('保存 JSESSIONID', 'cf-save-login');
+    const cancel = makeButton('关闭', 'cf-close-settings');
     const btns = document.createElement('div');
     btns.className = 'modal-btns';
-    const cancel = document.createElement('button');
-    cancel.textContent = '关闭';
-    cancel.addEventListener('click', () => {
+    btns.append(save, cancel);
+    const close = () => {
+      jsInput.value = '';
       overlay.remove();
       resolve(null);
-    });
-    const save = document.createElement('button');
-    save.className = 'primary';
-    save.textContent = '保存';
-    save.addEventListener('click', async () => {
-      const jsessionid = jsInput.value.trim();
-      await window.editorAPI.cfSaveSettings({ jsessionid });
-      state.cf.settings = { jsessionid };
-      testResult.textContent = '已保存';
-      testResult.className = 'cs-test-result ok';
-      toast('Codeforces 设置已保存', 'ok');
-    });
-    btns.appendChild(cancel);
-    btns.appendChild(save);
-    testBtn.addEventListener('click', async () => {
-      testResult.textContent = '测试中…';
-      testResult.className = 'cs-test-result';
-      const jsessionid = jsInput.value.trim();
-      await window.editorAPI.cfSaveSettings({ jsessionid });
-      state.cf.settings = { jsessionid };
-      const res = await window.editorAPI.cfTestLogin();
-      if (res.ok) {
-        testResult.textContent = '登录正常：' + res.handle;
-        testResult.className = 'cs-test-result ok';
-      } else {
-        testResult.textContent = '失败：' + res.error;
-        testResult.className = 'cs-test-result err';
+    };
+    cancel.addEventListener('click', close);
+    const show = (message, kind = '') => {
+      result.textContent = message;
+      result.className = 'cs-test-result ' + kind;
+    };
+    let busy = false;
+    const run = async (message, task) => {
+      if (busy) return;
+      busy = true;
+      const controls = [login, test, clear, jsInput, save];
+      controls.forEach(el => { el.disabled = true; });
+      show(message);
+      try {
+        await task();
+      } catch (err) {
+        show(err.message || '操作失败，请重试。', 'err');
+      } finally {
+        busy = false;
+        controls.forEach(el => { el.disabled = false; });
+        save.disabled = !jsInput.value.trim();
       }
+    };
+    jsInput.addEventListener('input', () => { save.disabled = busy || !jsInput.value.trim(); });
+    const storeSession = async () => {
+      const jsessionid = jsInput.value.trim();
+      if (!jsessionid) return;
+      const saved = await api.cfSaveSettings({ jsessionid });
+      if (!saved.ok) throw new Error(saved.error || '保存登录信息失败。');
+      jsInput.value = '';
+    };
+    save.addEventListener('click', () => run('正在保存…', async () => {
+      await storeSession();
+      show('已在本机加密保存，可测试登录状态。', 'ok');
+    }));
+    login.addEventListener('click', () => run('请在官网窗口完成登录，关闭窗口可取消。', async () => {
+      const res = await api.cfLogin();
+      if (!res.ok) return show(res.error, 'err');
+      jsInput.value = '';
+      show('已登录 ' + res.handle, 'ok');
+    }));
+    test.addEventListener('click', () => run('正在测试登录状态…', async () => {
+      await storeSession();
+      const res = await api.cfTestLogin();
+      if (res.ok) show('登录正常 · ' + res.handle, 'ok');
+      else show(res.error, 'err');
+    }));
+    clear.addEventListener('click', () => {
+      if (!window.confirm('清除此编辑器保存的 Codeforces 登录？工作区和题目绑定会保留。')) return;
+      run('正在清除本机登录…', async () => {
+        const res = await api.cfSaveSettings({ jsessionid: '' });
+        if (!res.ok) return show(res.error, 'err');
+        jsInput.value = '';
+        show('已清除本机登录。');
+      });
     });
-    dialog.appendChild(h);
-    dialog.appendChild(mkLabel('JSESSIONID'));
-    dialog.appendChild(jsInput);
-    dialog.appendChild(note);
+    dialog.append(h, note, actions, result, mkLabel('手动更新 JSESSIONID（仅在本机加密保存）'), jsInput);
     // 工作区设置
     dialog.appendChild(mkLabel('工作区（题目文件保存位置）'));
     const wsRow = document.createElement('div');
@@ -3920,19 +3975,17 @@ function openCfSettingsModal() {
     wsRow.appendChild(wsPickBtn);
     wsRow.appendChild(wsClearBtn);
     dialog.appendChild(wsRow);
-    dialog.appendChild(testBtn);
-    dialog.appendChild(testResult);
     dialog.appendChild(btns);
     overlay.appendChild(dialog);
     overlay.addEventListener('mousedown', (ev) => {
-      if (ev.target === overlay) {
-        overlay.remove();
-        resolve(null);
-      }
+      if (ev.target === overlay) close();
     });
     root.appendChild(overlay);
-    window.editorAPI.cfGetSettings().then((s) => {
-      jsInput.value = s.jsessionid || '';
+    run('正在读取登录状态…', async () => {
+      const settings = await api.cfGetSettings();
+      if (settings.error) return show(settings.error, 'err');
+      if (settings.browserHandle) return show('已保存官网账号 · ' + settings.browserHandle);
+      show(settings.configured ? '已保存登录信息，无需重新输入。' : '尚未登录 Codeforces。');
     });
   });
 }
@@ -3967,6 +4020,14 @@ function showCfJudgeModal(problem) {
   const btns = document.createElement('div');
   btns.className = 'modal-btns';
   const view = document.createElement('button');
+  const login = document.createElement('button');
+  login.textContent = '登录设置';
+  login.hidden = true;
+  login.addEventListener('click', () => {
+    controller.close();
+    openCfSettingsModal();
+  });
+  btns.appendChild(login);
   view.textContent = '查看提交记录';
   view.disabled = true;
   const close = document.createElement('button');
@@ -3984,7 +4045,8 @@ function showCfJudgeModal(problem) {
 
   let url = '';
   const controller = {
-    update({ kind, text, detailText, targetUrl } = {}) {
+    update({ kind, text, detailText, targetUrl, loginRequired } = {}) {
+      login.hidden = !loginRequired;
       if (kind) status.className = 'cf-judge-status ' + kind;
       if (text) statusText.textContent = text;
       if (detailText !== undefined) detail.textContent = detailText;
@@ -4055,10 +4117,13 @@ async function submitToCodeforces() {
     toast('请先打开要提交的代码文件', 'error');
     return;
   }
+  // Repeated shortcuts must not replace an open dialog or start a second confirmation.
+  const modalRoot = $('modal-root');
+  if (modalRoot.querySelector('.modal-overlay')) return;
   const settings = await window.editorAPI.cfGetSettings();
-  state.cf.settings = settings;
-  if (!settings.jsessionid) {
-    toast('请先配置 JSESSIONID（齿轮菜单 → Codeforces 提交设置…）', 'error');
+  if (modalRoot.querySelector('.modal-overlay') || state.cf.submitting || activeTab() !== tab) return;
+  if (!settings.configured) {
+    toast(settings.error || '请先登录 Codeforces。', 'info');
     openCfSettingsModal();
     return;
   }
@@ -4100,6 +4165,7 @@ async function submitToCodeforces() {
       tracker.update({
         kind: 'error',
         text: '提交失败',
+        loginRequired: res.loginRequired,
         detailText: res.error || 'Codeforces 没有接受本次提交'
       });
       toast('提交失败：' + res.error, 'error');
@@ -4123,8 +4189,10 @@ async function submitToCodeforces() {
 
     let submissionId = res.submissionId || null;
     let missingRecordAttempts = 0;
+    let queryErrors = 0;
     for (let attempt = 0; attempt < 150; attempt++) {
       if (attempt > 0) await waitMs(2000);
+      if (!tracker.isOpen()) return;
       const result = await window.editorAPI.cfPollVerdict({
         contestId: res.contestId,
         index: res.index,
@@ -4132,15 +4200,19 @@ async function submitToCodeforces() {
         afterSeconds: res.submittedAt,
         submissionId
       });
+      if (!tracker.isOpen()) return;
       if (!result.ok) {
+        queryErrors++;
         tracker.update({
           kind: 'warning',
-          text: '评测状态暂时不可用，正在重试',
+          text: queryErrors >= 5 ? '暂时无法获取评测，请查看提交记录' : '评测状态暂时不可用，正在重试',
           detailText: result.error || '网络连接暂时不稳定',
           targetUrl: res.myUrl
         });
+        if (queryErrors >= 5) return;
         continue;
       }
+      queryErrors = 0;
       if (!result.found) {
         missingRecordAttempts += 1;
         if (missingRecordAttempts >= 45) {
